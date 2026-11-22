@@ -2,7 +2,7 @@
 
 ## Resume here
 
-- **Current phase:** Phase 4: Replication and failover, in progress. Phases 0-3 are done and tagged `phase-0`..`phase-3`.
+- **Current phase:** Phase 5: Consumer groups, in progress (uncommitted work in the tree at the time of this commit). Phases 0-4 are done and tagged `phase-0`..`phase-4`.
 - **Done so far (Phase 4):** the replication core.
   - Protocol: AlterPartition (14) and OffsetsForLeaderEpoch (15) schemas; LeaderAndIsr now carries `liveLeaders`.
   - `Partition` (leader side):
@@ -28,7 +28,7 @@
   - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment and the `Controller`.
   - Brokers run in cluster mode (PG + Redis) and apply LeaderAndIsr/UpdateMetadata only from current controller epochs.
   - `tests/helpers/cluster.ts` is the in-process harness; `tests/chaos/` is the container harness (ADR 0003), run in CI with `gh workflow run CI --ref main`.
-- **Next step:** Check the container chaos run in GitHub Actions (`gh run list --event workflow_dispatch --limit 1`). If it is green, tick Phase 4 and tag `phase-4`. Then Phase 5 (consumer groups): FindCoordinator, JoinGroup, Heartbeat and LeaveGroup with server-side range and round-robin assignors, generations and session timeouts, OffsetCommit/OffsetFetch in PostgreSQL, auto-commit and `auto.offset.reset`.
+- **Next step:** Phase 5. The group coordinator lives in `packages/controller/src/group-coordinator.ts` and the assignors in `assignors.ts`. The client has `group.ts` (GroupMembership) and `Consumer.subscribe`; `AdminClient.groupLag` and `trib groups lag` report lag. Tests are in `tests/integration/groups.test.ts`. Coordinator failover (the controller dies) is the last failing test: debug why the member does not resume after the coordinator moves.
 - **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode. The dev laptop has 7.7 GB RAM: building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
 
 ### Known issues
@@ -56,10 +56,10 @@
   - [x] Three brokers form a cluster and spread partitions evenly (`tests/integration/cluster.test.ts`)
   - [x] Killing the controller elects a new one within the lease period (in-process with the real 10 s lease, and in containers: 9.07 s in CI run 45080129598)
   - [x] A paused-then-resumed old controller has its requests rejected (in-process fault injection: broker and PostgreSQL fences; containers with `docker pause`: CI run 45080129598)
-- [ ] **Phase 4: Replication and failover**
-  - [ ] The chaos verifier kills the leader during an `acks=all` load in 20 seeded runs and finds no lost acknowledged record
-  - [ ] The ISR shrinks while a follower is paused and grows when it resumes
-  - [ ] With two of three brokers down, `acks=all` writes fail with `NOT_ENOUGH_REPLICAS`
+- [x] **Phase 4: Replication and failover**
+  - [x] The chaos verifier kills the leader during an `acks=all` load in 20 seeded runs and finds no lost acknowledged record (`tests/integration/verifier.test.ts` in-process, and `tests/chaos/replication.test.ts` with `docker kill`: 23/23 chaos tests green in CI run 45083452815)
+  - [x] The ISR shrinks while a follower is paused and grows when it resumes (`replication.test.ts` in-process; `docker pause` in the chaos run)
+  - [x] With two of three brokers down, `acks=all` writes fail with `NOT_ENOUGH_REPLICAS` (`replication.test.ts`)
 - [ ] **Phase 5: Consumer groups**
   - [ ] Three consumers split six partitions two each
   - [ ] Killing one consumer hands its partitions to the others within one session timeout plus a rebalance
