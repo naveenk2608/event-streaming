@@ -1,0 +1,13 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/common/tsconfig.build.json" },
+    { "path": "packages/protocol/tsconfig.build.json" },
+    { "path": "packages/storage/tsconfig.build.json" },
+    { "path": "packages/controller/tsconfig.build.json" },
+    { "path": "packages/broker/tsconfig.build.json" },
+    { "path": "packages/client/tsconfig.build.json" },
+    { "path": "packages/admin-api/tsconfig.build.json" },
+    { "path": "packages/cli/tsconfig.build.json" }
+  ]
+}

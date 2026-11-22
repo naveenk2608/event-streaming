@@ -1,0 +1,20 @@
+{
+  "name": "@tributary/protocol",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Frame codec, API keys, error codes and record batch encoding",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@tributary/common": "0.0.0"
+  }
+}

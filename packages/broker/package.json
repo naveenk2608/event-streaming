@@ -1,0 +1,23 @@
+{
+  "name": "@tributary/broker",
+  "version": "0.0.0",
+  "private": true,
+  "description": "TCP server, partition manager, replication and purgatory",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@tributary/common": "0.0.0",
+    "@tributary/protocol": "0.0.0",
+    "@tributary/storage": "0.0.0",
+    "@tributary/controller": "0.0.0"
+  }
+}

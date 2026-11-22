@@ -1,0 +1,23 @@
+{
+  "name": "@tributary/admin-api",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Fastify HTTP and SSE service for the dashboard",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@tributary/common": "0.0.0",
+    "@tributary/protocol": "0.0.0",
+    "@tributary/client": "0.0.0",
+    "@tributary/controller": "0.0.0"
+  }
+}

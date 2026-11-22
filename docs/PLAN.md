@@ -89,6 +89,7 @@ tributary/
 │   ├── PROGRESS.md        # phase checklist, updated at the end of each session
 │   └── decisions/         # short ADRs, one per change to this plan
 ├── packages/
+│   ├── common/            # pino logger, zod config loader, waitFor (ADR 0001)
 │   ├── protocol/          # frame codec, API keys, error codes, record batch encoding
 │   ├── storage/           # segments, indexes, retention, crash recovery
 │   ├── controller/        # metadata store, election, replica assignment, group coordinator
@@ -105,7 +106,7 @@ tributary/
 └── .github/workflows/ci.yml
 ```
 
-Dependencies point one way: `protocol` and `storage` at the bottom, `controller`, `broker` and `client` above them, and `admin-api`, `cli` and `dashboard` on top. The controller code lives in its own package but runs inside whichever broker process holds the lease.
+Dependencies point one way: `common` at the very bottom, `protocol` and `storage` above it (storage uses the record batch codec from protocol, ADR 0001), `controller`, `broker` and `client` above them, and `admin-api`, `cli` and `dashboard` on top. The controller code lives in its own package but runs inside whichever broker process holds the lease.
 
 ## Storage engine
 
@@ -518,7 +519,7 @@ If one track stalls, switch to another: Phases 4, 5 and 7 do not wait on each ot
 
 ### Phase 1: Storage engine
 
-**Build.** The record batch codec with varints and CRC-32, segment files, the sparse index, segment roll, reads by offset, retention, crash recovery and the flush policy, all in `packages/storage` with no networking.
+**Build.** The record batch codec with varints and CRC-32 (in `packages/protocol`, ADR 0001), then segment files, the sparse index, segment roll, reads by offset, retention, crash recovery and the flush policy in `packages/storage`, all with no networking.
 
 **Done when.** A test appends 1,000,000 records across many segments, reopens the log, and reads back identical bytes. Chopping random bytes off the tail makes recovery truncate to the last valid batch, and retention deletes only closed segments.
 
@@ -614,7 +615,7 @@ Design: docs/PLAN.md. Progress: docs/PROGRESS.md. Decisions: docs/decisions/.
 | Phase | First prompt for the phase |
 | --- | --- |
 | 0 | Read docs/PLAN.md. Plan Phase 0: the npm-workspaces monorepo with the packages in the layout, strict TypeScript, ESLint, Prettier, Vitest, the CI workflow, Docker Compose with PostgreSQL and Redis, and the migration runner. Show me the plan before writing code. |
-| 1 | Start Phase 1 in packages/storage with the record batch codec, following the format table in docs/PLAN.md exactly. Write round-trip and fast-check tests first. |
+| 1 | Start Phase 1 with the record batch codec in packages/protocol, following the format table in docs/PLAN.md exactly. Write round-trip and fast-check tests first. |
 | 2 | Build the frame codec in packages/protocol, then a single-broker TCP server for Produce, Fetch, ListOffsets, Metadata and CreateTopics, including the fetch purgatory and socket backpressure. |
 | 3 | Add the controller: Redis lease with compare-and-set renewal, controller epoch in PostgreSQL, replica assignment, LeaderAndIsr and UpdateMetadata. Write the paused-controller fencing test first. |
 | 4 | Build the chaos verifier first, then replication: replica fetchers, ISR and HW, the acks=all purgatory, AlterPartition, leader election and HW truncation. Leader-epoch truncation comes last. |

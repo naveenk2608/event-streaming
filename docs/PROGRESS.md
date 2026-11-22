@@ -2,14 +2,15 @@
 
 ## Resume here
 
-- **Current phase:** Phase 0: Foundations. Not started; only the setup commit exists (CLAUDE.md, docs/PLAN.md, this file, .gitignore).
-- **Next step:** Phase 0, step 1: the npm-workspaces root (`package.json`, strict ESM `tsconfig.base.json`, ESLint + Prettier, Vitest) with one empty package per folder in the PLAN.md layout and a smoke test that `npm test` runs. Then the CI workflow, then Docker Compose with PostgreSQL and Redis, then the pino logger, zod config loader and SQL migration runner.
-- **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 (Docker Desktop was not running at setup; start it before `docker compose up`). Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`.
+- **Current phase:** Phase 0: Foundations, in progress.
+- **Done so far:** npm-workspaces monorepo with every package from the layout (plus `packages/common`), strict ESM TypeScript (`tsconfig.base.json`; root `tsconfig.json` typechecks from source via the `source` export condition; `tsconfig.build.json` builds with project references), ESLint flat config + Prettier, Vitest configs for unit / integration / chaos, and a smoke test per package. `npm run build`, `npm run typecheck`, `npm run lint` and `npm test` all pass.
+- **Next step:** Phase 0, step 2: the GitHub Actions workflow (`.github/workflows/ci.yml`). Then Docker Compose with PostgreSQL and Redis, then the pino logger, zod config loader and `waitFor` in `packages/common`, then the SQL migration runner in `packages/controller`.
+- **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 
 ### Known issues
 
 - None yet.
-- Heads-up for Phases 4 and 8: Windows has no SIGSTOP, so pause-based chaos tests (paused controller, paused follower) need a Linux runner such as Docker or GitHub Actions.
+- Pause-based chaos tests (paused controller, paused follower) use `docker pause` on brokers running in containers and run in GitHub Actions on Linux. That was the user's instruction, because Windows has no SIGSTOP; it needs an ADR when the chaos harness is built.
 
 ## Phases
 

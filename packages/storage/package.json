@@ -1,0 +1,21 @@
+{
+  "name": "@tributary/storage",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Segments, indexes, retention and crash recovery",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@tributary/common": "0.0.0",
+    "@tributary/protocol": "0.0.0"
+  }
+}

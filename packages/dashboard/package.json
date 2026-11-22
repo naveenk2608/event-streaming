@@ -1,0 +1,12 @@
+{
+  "name": "@tributary/dashboard",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Vite + TypeScript UI for brokers, partitions and consumer lag",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  }
+}
