@@ -19,7 +19,9 @@
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:chaos": "vitest run --config vitest.chaos.config.ts",
-    "migrate": "tsx --conditions=source packages/controller/src/bin/migrate.ts"
+    "migrate": "tsx --conditions=source packages/controller/src/bin/migrate.ts",
+    "trib": "tsx --conditions=source packages/cli/src/bin/trib.ts",
+    "broker": "tsx --conditions=source packages/broker/src/bin/broker.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

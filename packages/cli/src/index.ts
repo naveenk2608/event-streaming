@@ -1,2 +1,2 @@
 /** The trib command. */
-export const packageName = '@tributary/cli';
+export { run, type CliIo } from './cli.js';

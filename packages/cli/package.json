@@ -15,9 +15,10 @@
     "dist"
   ],
   "dependencies": {
+    "@tributary/client": "0.0.0",
     "@tributary/common": "0.0.0",
     "@tributary/protocol": "0.0.0",
-    "@tributary/client": "0.0.0"
+    "commander": "^15.1.0"
   },
   "bin": {
     "trib": "./dist/bin/trib.js"

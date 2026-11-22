@@ -3,8 +3,18 @@
 ## Resume here
 
 - **Current phase:** Phase 2: Single broker over TCP, in progress. Phases 0 and 1 are done and tagged `phase-0` and `phase-1`.
-- **Done so far (Phase 2):** `packages/protocol` has the frame codec (`frame.ts`: request/response frames, `FrameReader` with a chunk list and a max frame size), `ApiKey`, `ErrorCode` + `ProtocolError`, the binary Produce/Fetch bodies (`messages/binary.ts`; Fetch records carried by reference through `PartsWriter`), and the JSON control bodies with zod schemas (`messages/json.ts`: Metadata, CreateTopics, DeleteTopics, ListOffsets). acks=all is −1 on the wire.
-- **Next step:** Phase 2, step 2: the broker TCP server in `packages/broker`. That covers connection handling (in-order responses for pipelined requests, pause reading when `socket.write()` returns false until `drain`), the fetch purgatory, local metadata for a single broker, and handlers for Produce, Fetch, ListOffsets, Metadata and CreateTopics. Then the client (Connection, simple producer, manual-assign consumer, AdminClient, murmur2) and the `trib` CLI.
+- **Done so far (Phase 2):** all Phase 2 code is in. Waiting on CI before ticking Phase 2 and tagging `phase-2`.
+  - `packages/protocol`: frames, API keys, error codes, binary Produce/Fetch bodies, JSON control bodies (zod).
+  - `packages/broker`:
+    - `ClientConnection`: pipelined, answers in order, pauses reading on `write()===false` or at `maxInflightRequestsPerConnection`.
+    - `Purgatory`/`DelayedOperation`: watch before the first try; concurrent checks collapse.
+    - `ReplicaManager`: produce/fetch. Fetch waits on keys `hw:` (consumers) and `leo:` (followers).
+    - `Partition`: HW = LEO while each partition has one replica.
+    - `LocalMetadataStore` (`__metadata.json`), `MetadataCache`, `handlers.ts` (Produce, Fetch, ListOffsets, Metadata, CreateTopics, DeleteTopics) and `Broker`, plus `src/bin/broker.ts` (`npm run broker`).
+  - `packages/client`: `BrokerConnection`, `ClusterClient` (metadata, routing), `AdminClient`, Phase 2 `Producer` (one record per batch, murmur2 checked against Kafka's vectors), `Consumer` (manual `assign`, `seek`, `poll`, `auto.offset.reset`).
+  - `packages/cli`: `run(argv, io)` with `topics create|describe|list|delete`, `produce` and `consume` (`npm run trib -- ...`).
+  - Tests: `tests/integration/single-broker.test.ts` covers the CLI round trip, per-key order over 100k records on 3 partitions, and idle/waiting long-poll fetches, plus error paths and restart. `packages/broker/test/connection.test.ts` covers ordering and backpressure.
+- **Next step:** Confirm CI is green, tick Phase 2, tag `phase-2`. Then Phase 3, step 1: write the paused-controller fencing test first (it will need brokers in containers + `docker pause` in CI; locally, an in-process "paused" controller can be simulated by stopping its lease renewal and event loop work). Then the Redis lease with compare-and-set renewal, broker registration + heartbeats, controller epoch in PostgreSQL, replica assignment, LeaderAndIsr / UpdateMetadata, the metadata cache on every broker, and clients that refresh on `NOT_LEADER_OR_FOLLOWER`.
 - **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 

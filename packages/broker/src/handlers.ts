@@ -1,0 +1,147 @@
+import {
+  ApiKey,
+  createTopicsRequestSchema,
+  decodeFetchRequest,
+  decodeJson,
+  decodeProduceRequest,
+  deleteTopicsRequestSchema,
+  encodeFetchResponse,
+  encodeJson,
+  encodeProduceResponse,
+  ErrorCode,
+  isApiKey,
+  listOffsetsRequestSchema,
+  ListOffsetsTimestamp,
+  MalformedFrameError,
+  metadataRequestSchema,
+  type CreateTopicsResponse,
+  type DecodedRequest,
+  type FrameBody,
+  type ListOffsetsResponse,
+  type MetadataResponse,
+} from '@tributary/protocol';
+import type { Logger } from '@tributary/common';
+import type { MetadataCache } from './metadata/metadata-cache.js';
+import type { ReplicaManager } from './replica-manager.js';
+import type { RequestHandler } from './connection.js';
+
+/** What the request handlers need from the broker. */
+export interface BrokerRuntime {
+  brokerId: number;
+  logger: Logger;
+  metadata: MetadataCache;
+  replicas: ReplicaManager;
+  createTopics(request: ReturnType<typeof createTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
+  deleteTopics(request: ReturnType<typeof deleteTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
+}
+
+/** The smallest valid response body for each API, carrying only a top-level error. */
+export function errorResponseBody(apiKey: number, errorCode: ErrorCode): FrameBody {
+  switch (apiKey) {
+    case ApiKey.Produce:
+      return encodeProduceResponse({ errorCode, topics: [] });
+    case ApiKey.Fetch:
+      return encodeFetchResponse({ errorCode, topics: [] });
+    case ApiKey.Metadata:
+      return encodeJson({ errorCode, controllerId: -1, controllerEpoch: -1, brokers: [], topics: [] });
+    default:
+      return encodeJson({ errorCode, topics: [] });
+  }
+}
+
+function metadataResponse(rt: BrokerRuntime, topics: string[] | null): MetadataResponse {
+  const names = topics ?? rt.metadata.topics().map((t) => t.name);
+  return {
+    errorCode: ErrorCode.NONE,
+    controllerId: rt.metadata.controllerId,
+    controllerEpoch: rt.metadata.controllerEpoch,
+    brokers: rt.metadata.brokers(),
+    topics: names.map((name) => {
+      const topic = rt.metadata.topic(name);
+      return topic
+        ? { name, errorCode: ErrorCode.NONE, partitions: topic.partitions }
+        : { name, errorCode: ErrorCode.UNKNOWN_TOPIC_OR_PARTITION, partitions: [] };
+    }),
+  };
+}
+
+function listOffsets(rt: BrokerRuntime, body: Buffer): ListOffsetsResponse {
+  const req = decodeJson(listOffsetsRequestSchema, body, 'ListOffsets request');
+  return {
+    errorCode: ErrorCode.NONE,
+    topics: req.topics.map((t) => ({
+      topic: t.topic,
+      partitions: t.partitions.map((p) => {
+        const partition = rt.replicas.get(t.topic, p.partition);
+        if (!partition || !partition.isLeader) {
+          const errorCode = rt.metadata.partition(t.topic, p.partition)
+            ? ErrorCode.NOT_LEADER_OR_FOLLOWER
+            : ErrorCode.UNKNOWN_TOPIC_OR_PARTITION;
+          return { partition: p.partition, errorCode, offset: -1, leaderEpoch: -1 };
+        }
+        if (p.currentLeaderEpoch >= 0 && p.currentLeaderEpoch < partition.leaderEpoch) {
+          return {
+            partition: p.partition,
+            errorCode: ErrorCode.FENCED_LEADER_EPOCH,
+            offset: -1,
+            leaderEpoch: -1,
+          };
+        }
+        const offset =
+          p.timestamp === ListOffsetsTimestamp.Earliest ? partition.logStartOffset : partition.highWatermark;
+        return {
+          partition: p.partition,
+          errorCode: ErrorCode.NONE,
+          offset,
+          leaderEpoch: partition.leaderEpoch,
+        };
+      }),
+    })),
+  };
+}
+
+/** Routes each request to its handler. Unknown APIs close the connection. */
+export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
+  return async (request: DecodedRequest): Promise<FrameBody | null> => {
+    if (!isApiKey(request.apiKey) || request.apiVersion !== 0) {
+      throw new Error(`Unsupported API ${request.apiKey} version ${request.apiVersion}`);
+    }
+    try {
+      switch (request.apiKey) {
+        case ApiKey.Produce: {
+          const req = decodeProduceRequest(request.body);
+          const pending = rt.replicas.produce(req);
+          if (req.acks === 0) {
+            pending.catch((err: unknown) => rt.logger.error({ err }, 'acks=0 produce failed'));
+            return null;
+          }
+          return encodeProduceResponse(await pending);
+        }
+        case ApiKey.Fetch:
+          return encodeFetchResponse(await rt.replicas.fetch(decodeFetchRequest(request.body)));
+        case ApiKey.ListOffsets:
+          return encodeJson(listOffsets(rt, request.body));
+        case ApiKey.Metadata: {
+          const req = decodeJson(metadataRequestSchema, request.body, 'Metadata request');
+          return encodeJson(metadataResponse(rt, req.topics));
+        }
+        case ApiKey.CreateTopics: {
+          const req = decodeJson(createTopicsRequestSchema, request.body, 'CreateTopics request');
+          return encodeJson(await rt.createTopics(req));
+        }
+        case ApiKey.DeleteTopics: {
+          const req = decodeJson(deleteTopicsRequestSchema, request.body, 'DeleteTopics request');
+          return encodeJson(await rt.deleteTopics(req));
+        }
+        default:
+          return errorResponseBody(request.apiKey, ErrorCode.INVALID_REQUEST);
+      }
+    } catch (err) {
+      if (err instanceof MalformedFrameError) {
+        rt.logger.warn({ err, apiKey: request.apiKey }, 'invalid request body');
+        return errorResponseBody(request.apiKey, ErrorCode.INVALID_REQUEST);
+      }
+      throw err;
+    }
+  };
+}
