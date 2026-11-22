@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Broker and test data directories (partition logs, segments, indexes)
+data/
+data-*/
+
+# Test and coverage output
+coverage/
+playwright-report/
+test-results/
+
+# Environment files and secrets
+.env*
+
+# Logs and OS/editor noise
+npm-debug.log*
+.DS_Store
+Thumbs.db
