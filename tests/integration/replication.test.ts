@@ -168,4 +168,39 @@ describe('replication and failover', () => {
       await waitFor(async () => (await replicaBytes(tc!, old.leader, 'failover', 0)).equals(expected));
     },
   );
+
+  it(
+    'treats a broker that restarts within one heartbeat TTL as failed, then rejoined',
+    { timeout: 60_000 },
+    async () => {
+      // A long heartbeat TTL means the controller never sees the broker's key expire across the restart.
+      tc = await startCluster({ brokers: 3, heartbeatTtlMs: 20_000 });
+      client = new ClusterClient({ bootstrap: tc.bootstrap, metadataTimeoutMs: 1_000 });
+      await new AdminClient(client).createTopic({ name: 'bounce', partitions: 3, replicationFactor: 3 });
+      await tc.waitForTopic('bounce', 3);
+      await new Producer(client, { acks: 'all' }).send({ topic: 'bounce', partition: 0, value: 'x' });
+      const controller = await tc.waitForController();
+      const victim = [1, 2, 3].find((id) => id !== controller.brokerId)!;
+      const led = [0, 1, 2].filter((p) => controller.metadata.partition('bounce', p)!.leader === victim);
+      const epochsBefore = [0, 1, 2].map((p) => controller.metadata.partition('bounce', p)!.leaderEpoch);
+
+      await tc.killBroker(victim);
+      await tc.startBroker(victim);
+      // Leadership moved off the restarted broker and it hosts its replicas again as a follower.
+      await waitFor(() => led.every((p) => controller.metadata.partition('bounce', p)!.leader !== victim), {
+        timeoutMs: 15_000,
+        message: 'leadership to move off the restarted broker',
+      });
+      for (const p of led)
+        expect(controller.metadata.partition('bounce', p)!.leaderEpoch).toBeGreaterThan(epochsBefore[p]!);
+      await tc.waitForTopic('bounce', 3);
+      await waitFor(
+        () => [0, 1, 2].every((p) => controller.metadata.partition('bounce', p)!.isr.includes(victim)),
+        {
+          timeoutMs: 20_000,
+          message: 'the restarted broker to rejoin every ISR',
+        },
+      );
+    },
+  );
 });

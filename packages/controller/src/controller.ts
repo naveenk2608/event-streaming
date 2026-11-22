@@ -95,6 +95,8 @@ export class Controller {
 
   private brokers = new Map<number, BrokerInfo>();
   private live = new Set<number>();
+  /** Heartbeat value per live broker; a new value means the broker restarted and lost its state. */
+  private incarnations = new Map<number, string>();
   private topics = new Map<string, TopicRow>();
   private partitions = new Map<string, PartitionRow>();
   private readonly resync = new Set<number>();
@@ -226,7 +228,9 @@ export class Controller {
   private async loadState(): Promise<void> {
     const brokers = await this.options.store.listBrokers();
     this.brokers = new Map(brokers.map((b) => [b.brokerId, b]));
-    this.live = await liveBrokers(this.options.redis, this.options.keys, [...this.brokers.keys()]);
+    const live = await liveBrokers(this.options.redis, this.options.keys, [...this.brokers.keys()]);
+    this.live = new Set(live.keys());
+    this.incarnations = live;
     const state = await this.options.store.loadState();
     this.topics = new Map(state.topics.map((t) => [t.name, t]));
     this.partitions = new Map(state.partitions.map((p) => [partitionKey(p.topic, p.partition), p]));
@@ -467,16 +471,32 @@ export class Controller {
     }
     const brokers = await this.options.store.listBrokers();
     this.brokers = new Map(brokers.map((b) => [b.brokerId, b]));
-    const nowLive = await liveBrokers(this.options.redis, this.options.keys, [...this.brokers.keys()]);
-    const joined = [...nowLive].filter((id) => !this.live.has(id));
+    const heartbeats = await liveBrokers(this.options.redis, this.options.keys, [...this.brokers.keys()]);
+    const nowLive = new Set(heartbeats.keys());
+    // A broker that restarted within one heartbeat TTL never looked dead, but it lost its state: handle it
+    // as a failure followed by a startup, as Kafka does with broker epochs.
+    const bounced = [...nowLive].filter(
+      (id) => this.live.has(id) && this.incarnations.get(id) !== heartbeats.get(id),
+    );
+    const joined = [...[...nowLive].filter((id) => !this.live.has(id)), ...bounced];
     const left = [...this.live].filter((id) => !nowLive.has(id));
     const resync = [...this.resync].filter((id) => nowLive.has(id) && !joined.includes(id));
     if (joined.length === 0 && left.length === 0 && resync.length === 0) return;
     await this.guard('liveness');
-    this.live = nowLive;
     if (joined.length > 0 || left.length > 0)
-      this.log.info({ joined, left, live: [...nowLive] }, 'broker liveness changed');
-    const changed = await this.electLeaders();
+      this.log.info({ joined, left, bounced, live: [...nowLive] }, 'broker liveness changed');
+    const changedRows = new Map<string, PartitionRow>();
+    if (bounced.length > 0) {
+      this.live = new Set([...nowLive].filter((id) => !bounced.includes(id)));
+      for (const row of await this.electLeaders())
+        changedRows.set(partitionKey(row.topic, row.partition), row);
+    }
+    this.live = nowLive;
+    this.incarnations = heartbeats;
+    for (const row of await this.electLeaders()) changedRows.set(partitionKey(row.topic, row.partition), row);
+    const changed = [...changedRows.values()].map(
+      (row) => this.partitions.get(partitionKey(row.topic, row.partition)) ?? row,
+    );
     const targets = new Map<number, Map<string, PartitionRow>>();
     const add = (id: number, row: PartitionRow): void => {
       if (!this.live.has(id)) return;

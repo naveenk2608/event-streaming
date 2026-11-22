@@ -38,6 +38,7 @@ x-broker-env: &broker-env
 services:
   postgres:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: tributary
       POSTGRES_PASSWORD: tributary
@@ -54,6 +55,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
       - '${TRIB_REDIS_PUBLISH_PORT:-6379}:6379'
     healthcheck:

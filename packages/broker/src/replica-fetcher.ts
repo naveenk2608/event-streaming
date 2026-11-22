@@ -21,6 +21,8 @@ export interface ReplicaFetcherOptions {
   fetchMaxWaitMs: number;
   fetchMaxBytes: number;
   truncation: 'leaderEpoch' | 'highWatermark';
+  /** Test hook: while it returns true, fetchers finish truncation but do not fetch. */
+  holdAfterTruncation?: () => boolean;
 }
 
 interface Assignment {
@@ -74,6 +76,11 @@ export class ReplicaFetcher {
 
   remove(key: string): void {
     this.assigned.delete(key);
+  }
+
+  /** Whether `key` is assigned here and still has to find its divergence point. */
+  needsTruncation(key: string): boolean | undefined {
+    return this.assigned.get(key)?.needsTruncation;
   }
 
   /** Test hook: stop fetching (like a frozen follower) until resume(). */
@@ -194,6 +201,10 @@ export class ReplicaFetcher {
     for (const a of [...this.assigned.values()]) {
       if (a.needsTruncation) await this.truncate(conn, a);
     }
+    if (this.options.holdAfterTruncation?.()) {
+      await this.idle(100);
+      return;
+    }
     const entries = [...this.assigned.values()].filter((a) => !a.needsTruncation);
     if (entries.length === 0) return;
     const epochs = new Map(entries.map((a) => [a.partition.key, a.partition.leaderEpoch]));
@@ -274,8 +285,22 @@ export class ReplicaFetcher {
 export class ReplicaFetcherManager {
   private readonly fetchers = new Map<number, ReplicaFetcher>();
   private paused = false;
+  /** Test hook: finish truncation but stop before fetching (used to reproduce double failures). */
+  holdAfterTruncation = false;
+  private readonly options: ReplicaFetcherOptions;
 
-  constructor(private readonly options: ReplicaFetcherOptions) {}
+  constructor(options: ReplicaFetcherOptions) {
+    this.options = { ...options, holdAfterTruncation: () => this.holdAfterTruncation };
+  }
+
+  /** Whether the fetcher following `key` still has to truncate (undefined when not following it). */
+  needsTruncation(key: string): boolean | undefined {
+    for (const f of this.fetchers.values()) {
+      const v = f.needsTruncation(key);
+      if (v !== undefined) return v;
+    }
+    return undefined;
+  }
 
   /** Follows `partition` from `leader`, optionally finding the divergence point first. */
   assign(partition: Partition, leader: BrokerInfo, needsTruncation: boolean): void {

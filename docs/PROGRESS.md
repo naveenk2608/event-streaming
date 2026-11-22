@@ -18,16 +18,17 @@
     - Sends to brokers are ordered per broker and not awaited by the liveness loop or AlterPartition.
   - Broker: roles and fetchers from LeaderAndIsr, `proposeIsr` → AlterPartition, routes for AlterPartition/OffsetsForLeaderEpoch, `replication` config (lagTimeMaxMs, fetchMaxWaitMs, fetchMaxBytes, minInsyncReplicas, truncation).
   - `PartitionLog.truncateFullyAndStartAt`.
-  - Tests in `tests/integration/replication.test.ts`: byte-identical replicas, ISR shrink/grow around a paused follower (Done-when 2), NOT_ENOUGH_REPLICAS with 2 of 3 down (Done-when 3), failover keeps acked records and the old leader rejoins.
+  - Tests in `tests/integration/replication.test.ts`: byte-identical replicas, ISR shrink/grow around a paused follower (Done-when 2), NOT_ENOUGH_REPLICAS with 2 of 3 down (Done-when 3), failover keeps acked records and the old leader rejoins, and a broker restarted within one heartbeat TTL is handled as failed then rejoined.
+  - Bounce detection: the heartbeat value is a per-start incarnation, and the controller handles a changed incarnation as a failure followed by a startup.
+  - `tests/helpers/verifier.ts` (`ChaosVerifier`, `seededRandom`) and `tests/integration/verifier.test.ts`: 20 seeded leader kills under `acks=all` load. No lost acked records, per-key order holds, and nothing a consumer saw vanished (Done-when 1; about 115 s locally).
+  - `tests/integration/truncation.test.ts`: the double failure (leader dies, the new leader dies right after a follower truncated). High-watermark truncation loses acked records; leader-epoch truncation keeps them all. The fetcher test hooks are `holdAfterTruncation` and `needsTruncation(key)`.
+  - `packages/broker/test/partition.test.ts`: HW, lag/caught-up rule, shrink/expand proposals, min ISR cap.
+  - `tests/chaos/replication.test.ts` (containers): 20 seeded `docker kill` leader runs with the verifier, and a follower frozen with `docker pause` leaving and rejoining the ISR.
 - **Phase 3 recap (for context):**
   - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment and the `Controller`.
   - Brokers run in cluster mode (PG + Redis) and apply LeaderAndIsr/UpdateMetadata only from current controller epochs.
   - `tests/helpers/cluster.ts` is the in-process harness; `tests/chaos/` is the container harness (ADR 0003), run in CI with `gh workflow run CI --ref main`.
-- **Next step:** Phase 4, step 2:
-  1. The double-failure truncation test (high-watermark mode loses an acked record; leader-epoch mode keeps it).
-  2. The in-process chaos verifier, `tests/integration/verifier.test.ts`: 20 seeded leader kills under an `acks=all` load. It checks no lost acked record, per-key order, and that no record a consumer saw later vanished (Done-when 1).
-  3. Container chaos tests for leader kill and follower `docker pause`.
-  4. Partition unit tests.
+- **Next step:** Check the container chaos run in GitHub Actions (`gh run list --event workflow_dispatch --limit 1`). If it is green, tick Phase 4 and tag `phase-4`. Then Phase 5 (consumer groups): FindCoordinator, JoinGroup, Heartbeat and LeaveGroup with server-side range and round-robin assignors, generations and session timeouts, OffsetCommit/OffsetFetch in PostgreSQL, auto-commit and `auto.offset.reset`.
 - **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode. The dev laptop has 7.7 GB RAM: building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
 
 ### Known issues

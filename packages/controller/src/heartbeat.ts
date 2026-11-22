@@ -1,10 +1,16 @@
+import { randomBytes } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import type { Logger } from '@tributary/common';
 import type { RedisKeys } from './redis-keys.js';
 
-/** Refreshes `trib:broker:<id>` every intervalMs with a ttlMs TTL; a missing key means a dead broker. */
+/**
+ * Refreshes `trib:broker:<id>` every intervalMs with a ttlMs TTL; a missing key means a dead broker. The
+ * value is this process's incarnation, new on every start, so the controller can tell a broker that
+ * restarted within one TTL (its state is gone) from one that kept running.
+ */
 export class BrokerHeartbeat {
   private timer: NodeJS.Timeout | undefined;
+  readonly incarnation = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
 
   constructor(
     private readonly redis: Redis,
@@ -16,7 +22,7 @@ export class BrokerHeartbeat {
   ) {}
 
   async beat(): Promise<void> {
-    await this.redis.set(this.keys.broker(this.brokerId), String(Date.now()), 'PX', this.ttlMs);
+    await this.redis.set(this.keys.broker(this.brokerId), this.incarnation, 'PX', this.ttlMs);
   }
 
   async start(): Promise<void> {
@@ -35,13 +41,18 @@ export class BrokerHeartbeat {
   }
 }
 
-/** Which of `brokerIds` currently have a heartbeat key. */
+/** The incarnation of each of `brokerIds` that currently has a heartbeat key. */
 export async function liveBrokers(
   redis: Redis,
   keys: RedisKeys,
   brokerIds: readonly number[],
-): Promise<Set<number>> {
-  if (brokerIds.length === 0) return new Set();
+): Promise<Map<number, string>> {
+  if (brokerIds.length === 0) return new Map();
   const values = await redis.mget(...brokerIds.map((id) => keys.broker(id)));
-  return new Set(brokerIds.filter((_, i) => values[i] !== null));
+  const live = new Map<number, string>();
+  brokerIds.forEach((id, i) => {
+    const v = values[i];
+    if (v !== null && v !== undefined) live.set(id, v);
+  });
+  return live;
 }
