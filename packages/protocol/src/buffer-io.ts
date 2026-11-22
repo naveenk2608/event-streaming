@@ -41,6 +41,12 @@ export class BufferWriter {
     return this.pos;
   }
 
+  /** Forgets what was written so the writer can be reused; keeps the allocated memory. */
+  reset(): this {
+    this.pos = 0;
+    return this;
+  }
+
   private ensure(extra: number): void {
     const needed = this.pos + extra;
     if (needed <= this.buf.length) return;

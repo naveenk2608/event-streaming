@@ -3,8 +3,10 @@
 ## Resume here
 
 - **Current phase:** Phase 1: Storage engine, in progress. Phase 0 is done and tagged `phase-0`.
-- **Done so far (Phase 1):** `packages/protocol` has zig-zag varints (`writeVarint`/`readVarint`, range ±(2^52−1)), `BufferWriter`/`BufferReader` (bounds-checked, int64 as safe JS numbers) and `crc32` (node:zlib).
-- **Next step:** Phase 1, step 2: the record batch codec in `packages/protocol/src/record-batch.ts`. That means the 60-byte header exactly as in the PLAN.md table, records with varint fields, gzip, CRC check, in-place stamping of baseOffset/leaderEpoch, and a batch iterator. Write round-trip and fast-check tests first.
+- **Done so far (Phase 1):**
+  - `packages/protocol` has zig-zag varints, `BufferWriter`/`BufferReader` and `crc32`.
+  - `packages/protocol/src/record-batch.ts` has the record batch codec. It covers the 60-byte header with field offsets in `BatchField`, varint records, gzip (attributes bits 0-2), and CRC over attributes..end. It also has `validateBatch`, `stampBatch` (baseOffset/leaderEpoch, outside the CRC), `scanBatches` and `nextOffsetAfter`, plus async and sync encode/decode. Offsets, timestamps and producer ids are JS numbers (safe up to 2^53).
+- **Next step:** Phase 1, step 3: `packages/storage`, starting with segment files plus the sparse offset index (`NNNNNNNNNNNNNNNNNNNN.log` / `.index`, 8-byte entries of relative offset int32 and position int32). Then the partition log (per-partition append queue, LEO, segment roll on `segment.bytes`/`segment.ms`, reads by offset with `maxBytes` that always return at least one batch), then flush policy, retention, crash recovery with the `.clean-shutdown` marker, and `leader-epoch-checkpoint`.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 
 ### Known issues
