@@ -1,7 +1,7 @@
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { Redis } from 'ioredis';
 import pg from 'pg';
-import { createLogger, SerialQueue, type Logger } from '@tributary/common';
+import { createLogger, delay, SerialQueue, type Logger } from '@tributary/common';
 import {
   BrokerHeartbeat,
   Controller,
@@ -84,6 +84,14 @@ export class Broker {
       timings: config.controller,
       defaultReplicationFactor: config.defaultReplicationFactor,
     });
+    const { testPauseAction, testPauseMs } = config;
+    if (testPauseAction && testPauseMs > 0) {
+      this.controller.testHooks.beforeAction = async (action) => {
+        if (action !== testPauseAction) return;
+        logger.warn({ action, testPauseMs }, 'test pause point reached');
+        await delay(testPauseMs);
+      };
+    }
   }
 
   static async start(input: BrokerConfigInput = {}, options: BrokerStartOptions = {}): Promise<Broker> {

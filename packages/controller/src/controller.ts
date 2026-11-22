@@ -449,6 +449,10 @@ export class Controller {
       );
     } catch (err) {
       if (err instanceof StaleControllerEpochError) {
+        this.log.warn(
+          { ownEpoch: err.ownEpoch, currentEpoch: err.currentEpoch },
+          'PostgreSQL rejected a write from a stale controller epoch',
+        );
         this.resign(err.message);
         return fail(ErrorCode.NOT_CONTROLLER);
       }
@@ -487,6 +491,10 @@ export class Controller {
           );
         } catch (err) {
           if (err instanceof StaleControllerEpochError) {
+            this.log.warn(
+              { ownEpoch: err.ownEpoch, currentEpoch: err.currentEpoch },
+              'PostgreSQL rejected a write from a stale controller epoch',
+            );
             this.resign(err.message);
             return { errorCode: ErrorCode.NOT_CONTROLLER, topics: [] };
           }

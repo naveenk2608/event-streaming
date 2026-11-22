@@ -477,7 +477,7 @@ Integration tests start real brokers inside the test process, each on a random p
 
 ### Chaos tests
 
-Chaos tests run brokers as child processes, so a script can kill them with SIGKILL, pause them with SIGSTOP to mimic a long GC pause, restart the controller, or cut links between brokers through Toxiproxy. Meanwhile a verifier produces numbered records per key with `acks=all`.
+Chaos tests run brokers as separate processes in Docker containers (ADR 0003), so a script can kill them with `docker kill` (SIGKILL), freeze them with `docker pause` to mimic a long GC pause, restart the controller, or cut links between brokers through Toxiproxy. They run on Linux in GitHub Actions. Meanwhile a verifier produces numbered records per key with `acks=all`.
 
 Afterwards the verifier consumes everything and asserts three things: every acknowledged record is present, per-key order holds, and no consumer saw a record that later vanished. Each chaos test takes a seed, so a failing run can be replayed exactly.
 
@@ -642,7 +642,7 @@ Once Phase 8 is done, pick stretch goals by what you want to learn next; the fir
 | TLS, authentication and ACLs | Encrypted connections and per-topic permissions |
 | Smarter placement | Rack-aware replicas, preferred-leader rebalancing and controlled shutdown |
 
-**Split brain from leases.** A controller that pauses past its lease (a GC pause, a sleeping laptop) can wake up still believing it leads. The monotonic-clock check stops most of that and the epochs reject what slips through, so prove it with a SIGSTOP test rather than trusting it.
+**Split brain from leases.** A controller that pauses past its lease (a GC pause, a sleeping laptop) can wake up still believing it leads. The monotonic-clock check stops most of that and the epochs reject what slips through, so prove it with a pause test (`docker pause`, ADR 0003) rather than trusting it.
 
 **Torn and unsynced writes.** A crash can leave half a batch at the end of a segment, which is why recovery checks lengths and CRCs before trusting anything. Data written but not yet fsynced can vanish on power loss, and replication with `acks=all` is what covers that.
 

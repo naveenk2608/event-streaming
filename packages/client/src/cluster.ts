@@ -20,6 +20,8 @@ export interface ClusterClientOptions {
   clientId?: string;
   requestTimeoutMs?: number;
   connectTimeoutMs?: number;
+  /** Timeout for each Metadata request; a broker that does not answer in time is skipped. Default 5 000 ms. */
+  metadataTimeoutMs?: number;
   logger?: Logger;
 }
 
@@ -48,12 +50,15 @@ export class ClusterClient {
   private readonly connections = new Map<string, Promise<BrokerConnection>>();
   private meta: MetadataResponse | undefined;
   private refreshing: Promise<MetadataResponse> | undefined;
+  private refreshCursor = 0;
+  private readonly metadataTimeoutMs: number;
   private closed = false;
 
   constructor(readonly options: ClusterClientOptions) {
     this.bootstrap = parseBootstrap(options.bootstrap);
     if (this.bootstrap.length === 0) throw new Error('At least one bootstrap address is required');
     this.clientId = options.clientId ?? 'tributary-client';
+    this.metadataTimeoutMs = options.metadataTimeoutMs ?? 5_000;
     this.logger = options.logger ?? createLogger({ name: 'client' });
   }
 
@@ -121,22 +126,38 @@ export class ClusterClient {
     if (this.refreshing) return this.refreshing;
     this.refreshing = (async () => {
       let lastError: unknown;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const conn = await this.anyConnection();
-          const body = await conn.request(ApiKey.Metadata, encodeJson({ topics: null }));
-          const meta = decodeJson(metadataResponseSchema, body, 'Metadata response');
-          if (meta.errorCode !== ErrorCode.NONE)
-            throw new ProtocolError(meta.errorCode as ErrorCode, 'Metadata');
-          this.meta = meta;
-          return meta;
-        } catch (err) {
-          lastError = err;
-          if (this.closed) break;
-          await delay(100 * (attempt + 1));
+      for (let round = 0; round < 3 && !this.closed; round++) {
+        // Ask each known broker in turn, so a dead or frozen broker only costs one short timeout.
+        const seen = new Set<string>();
+        const candidates = [...(this.meta?.brokers ?? []), ...this.bootstrap].filter((c) => {
+          const k = `${c.host}:${c.port}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+        const start = this.refreshCursor++ % candidates.length;
+        for (let i = 0; i < candidates.length && !this.closed; i++) {
+          const c = candidates[(start + i) % candidates.length] as { host: string; port: number };
+          let conn: BrokerConnection | undefined;
+          try {
+            conn = await this.connectTo(c.host, c.port);
+            const body = await conn.request(ApiKey.Metadata, encodeJson({ topics: null }), {
+              timeoutMs: this.metadataTimeoutMs,
+            });
+            const meta = decodeJson(metadataResponseSchema, body, 'Metadata response');
+            if (meta.errorCode !== ErrorCode.NONE) {
+              throw new ProtocolError(meta.errorCode as ErrorCode, 'Metadata');
+            }
+            this.meta = meta;
+            return meta;
+          } catch (err) {
+            lastError = err;
+            if (err instanceof ProtocolError && err.code === ErrorCode.REQUEST_TIMED_OUT) conn?.close();
+          }
         }
+        await delay(100 * (round + 1));
       }
-      throw lastError;
+      throw lastError ?? new ConnectionClosedError('any broker');
     })().finally(() => {
       this.refreshing = undefined;
     });

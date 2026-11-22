@@ -1,5 +1,39 @@
 # Local development stack. Credentials are local-only defaults, not secrets.
+#
+#   docker compose -f docker/docker-compose.yml up -d                     # PostgreSQL and Redis only
+#   docker compose -f docker/docker-compose.yml --profile cluster up -d   # plus a 3-broker cluster
+#
+# Brokers share one network namespace (the `netns` service), so each one listens on its own port
+# (909N) and can advertise 127.0.0.1:909N: the same address works from the host and from the other
+# brokers. `docker pause` / `docker kill` on a broker container still affects only that broker.
 name: tributary
+
+x-broker: &broker
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  image: tributary-broker:dev
+  network_mode: 'service:netns'
+  restart: 'no'
+  profiles: [cluster]
+  depends_on:
+    netns:
+      condition: service_started
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+x-broker-env: &broker-env
+  TRIB_HOST: 0.0.0.0
+  TRIB_ADVERTISED_HOST: 127.0.0.1
+  TRIB_DATA_DIR: /data
+  TRIB_PG_URL: postgres://tributary:tributary@postgres:5432/tributary
+  TRIB_REDIS_URL: redis://redis:6379
+  TRIB_LOG_LEVEL: ${TRIB_LOG_LEVEL:-info}
+  # Test only: lets chaos tests stop the controller at a known point (see brokerConfigSchema).
+  TRIB_TEST_PAUSE_ACTION: ${TRIB_TEST_PAUSE_ACTION:-}
+  TRIB_TEST_PAUSE_MS: ${TRIB_TEST_PAUSE_MS:-0}
 
 services:
   postgres:
@@ -9,7 +43,7 @@ services:
       POSTGRES_PASSWORD: tributary
       POSTGRES_DB: tributary
     ports:
-      - '5432:5432'
+      - '${TRIB_PG_PUBLISH_PORT:-5432}:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -21,12 +55,51 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - '6379:6379'
+      - '${TRIB_REDIS_PUBLISH_PORT:-6379}:6379'
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 2s
       timeout: 5s
       retries: 30
 
+  netns:
+    image: alpine:3.20
+    command: ['sleep', 'infinity']
+    init: true
+    profiles: [cluster]
+    ports:
+      - '9091-9093:9091-9093'
+      - '9401-9403:9401-9403'
+
+  broker-1:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      TRIB_BROKER_ID: '1'
+      TRIB_PORT: '9091'
+    volumes:
+      - broker1:/data
+
+  broker-2:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      TRIB_BROKER_ID: '2'
+      TRIB_PORT: '9092'
+    volumes:
+      - broker2:/data
+
+  broker-3:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      TRIB_BROKER_ID: '3'
+      TRIB_PORT: '9093'
+    volumes:
+      - broker3:/data
+
 volumes:
   pgdata:
+  broker1:
+  broker2:
+  broker3:

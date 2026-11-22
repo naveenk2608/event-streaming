@@ -102,4 +102,17 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Build the broker image
+        run: docker compose -f docker/docker-compose.yml --profile cluster build
       - run: npm run test:chaos
+      - name: Broker logs on failure
+        if: failure()
+        run: |
+          for p in $(docker compose ls -q | grep trib-chaos || true); do
+            docker compose -p "$p" -f docker/docker-compose.yml --profile cluster logs --no-color --tail 300 || true
+          done
+      - if: always()
+        run: |
+          for p in $(docker compose ls -aq | grep trib-chaos || true); do
+            docker compose -p "$p" -f docker/docker-compose.yml --profile cluster down -v || true
+          done

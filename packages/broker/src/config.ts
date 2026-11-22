@@ -42,6 +42,12 @@ export const brokerConfigSchema = z.object({
   defaultReplicationFactor: envInt.positive().default(3),
   /** Defaults for every partition log; topics override them with their own config. */
   log: logConfigSchema.default(logConfigSchema.parse({})),
+  /**
+   * Test only (chaos tests): after passing its lease check for this controller action, the controller logs
+   * "test pause point reached" and waits testPauseMs, so a test can `docker pause` it right there.
+   */
+  testPauseAction: z.string().optional(),
+  testPauseMs: envInt.nonnegative().default(0),
 });
 
 export type BrokerConfig = z.output<typeof brokerConfigSchema>;
