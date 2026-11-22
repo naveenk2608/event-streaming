@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { BrokerConnection } from '@tributary/client';
+import { waitFor } from '@tributary/common';
 import {
   ApiKey,
   decodeJson,
@@ -125,5 +126,21 @@ export class DockerCluster {
     } finally {
       conn?.close();
     }
+  }
+
+  /**
+   * Waits until every broker answers and all of them agree on one controller (same epoch) and on three
+   * live brokers, which only happens once the controller has seen everyone and pushed its metadata.
+   */
+  async waitForCluster(timeoutMs = 120_000): Promise<MetadataResponse> {
+    return waitFor(
+      async () => {
+        const metas = await Promise.all([1, 2, 3].map((id) => this.metadataFrom(id)));
+        if (metas.some((m) => !m || m.brokers.length !== 3 || m.controllerId < 0)) return undefined;
+        const controllers = new Set(metas.map((m) => `${m!.controllerId}/${m!.controllerEpoch}`));
+        return controllers.size === 1 ? metas[0] : undefined;
+      },
+      { timeoutMs, intervalMs: 250, message: 'three brokers agreeing on one controller' },
+    );
   }
 }

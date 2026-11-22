@@ -42,7 +42,7 @@ describe('replication under real kills and pauses (containers)', () => {
 
   beforeAll(async () => {
     await dc.up();
-    await waitFor(async () => (await view())?.brokers.length === 3, { timeoutMs: 120_000, intervalMs: 500 });
+    await dc.waitForCluster();
   }, 1_200_000);
 
   afterAll(async () => {
@@ -55,6 +55,7 @@ describe('replication under real kills and pauses (containers)', () => {
       const random = seededRandom(seed);
       const topic = `verify-${seed}`;
       const partitions = 3;
+      await dc.waitForCluster();
       const admin = new AdminClient(new ClusterClient({ bootstrap: dc.bootstrap, metadataTimeoutMs: 2_000 }));
       try {
         await admin.createTopic({ name: topic, partitions, replicationFactor: 3 });
@@ -93,6 +94,7 @@ describe('replication under real kills and pauses (containers)', () => {
   );
 
   it('shrinks the ISR while a follower is frozen with docker pause and grows it after unpause', async () => {
+    await dc.waitForCluster();
     const admin = new AdminClient(new ClusterClient({ bootstrap: dc.bootstrap, metadataTimeoutMs: 2_000 }));
     try {
       await admin.createTopic({ name: 'paused-follower', partitions: 1, replicationFactor: 3 });

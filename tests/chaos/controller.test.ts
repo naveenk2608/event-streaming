@@ -27,17 +27,7 @@ describe('controller under real kills and pauses (containers)', () => {
     return undefined;
   }
 
-  async function formed(timeoutMs = 120_000) {
-    return waitFor(
-      async () => {
-        const metas = await Promise.all([1, 2, 3].map((id) => dc.metadataFrom(id)));
-        if (metas.some((m) => !m || m.brokers.length !== 3 || m.controllerId < 0)) return undefined;
-        const controllers = new Set(metas.map((m) => `${m!.controllerId}/${m!.controllerEpoch}`));
-        return controllers.size === 1 ? metas[0] : undefined;
-      },
-      { timeoutMs, intervalMs: 250, message: 'three brokers agreeing on one controller' },
-    );
-  }
+  const formed = (timeoutMs?: number) => dc.waitForCluster(timeoutMs);
 
   beforeAll(async () => {
     await dc.up();
