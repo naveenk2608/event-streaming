@@ -2,17 +2,9 @@
 
 ## Resume here
 
-- **Current phase:** Phase 1: Storage engine, in progress. Phase 0 is done and tagged `phase-0`.
-- **Done so far (Phase 1):** all Phase 1 code is in. Waiting on CI before ticking Phase 1 and tagging `phase-1`.
-  - `packages/protocol`: varints, `BufferWriter`/`BufferReader`, `crc32` and the record batch codec (`record-batch.ts`).
-  - `packages/storage`:
-    - `OffsetIndex`: sparse 8-byte entries, kept in memory and appended to file.
-    - `Segment`: `.log` + `.index`. It handles append, `locate`/`read` (whole batches, ≥1 batch, `maxOffset`), `truncateTo` (whole batches) and crash `recover` (lengths + CRC + offset continuity, truncate, rebuild index).
-    - `LeaderEpochCache`: the `leader-epoch-checkpoint` file, written atomically.
-    - `PartitionLog`: per-partition `SerialQueue`, `appendAsLeader` (stamps offset and epoch) / `appendAsFollower`, roll on `segment.bytes`/`segment.ms`, `read`, `truncateTo`, `deleteRetainedSegments` (time then size, closed segments only, prefix only), and a `flush.ms` timer (0 = fsync every append).
-    - `LogManager`: `topic-partition` dirs, `.clean-shutdown` marker, recovery when it is missing, retention timer.
-  - Tests: `million-records.test.ts` (Done-when 1), `recovery.test.ts` (Done-when 2: chop 1-400 bytes, 25 seeded runs) and `retention.test.ts` (Done-when 3).
-- **Next step:** Confirm CI is green, tick Phase 1, tag `phase-1`. Then Phase 2, step 1: the frame codec in `packages/protocol`, then API keys and error codes. Request header: int32 size | int16 apiKey | int16 apiVersion | int32 correlationId | int16 clientIdLength | clientId | body. Response header: int32 size | int32 correlationId | body. Also a frame reader that keeps a chunk list and enforces `socket.request.max.bytes`.
+- **Current phase:** Phase 2: Single broker over TCP, in progress. Phases 0 and 1 are done and tagged `phase-0` and `phase-1`.
+- **Done so far (Phase 2):** nothing committed yet. The frame codec, API keys, error codes and message bodies are in progress in `packages/protocol`.
+- **Next step:** Phase 2, step 1: commit the frame codec (`frame.ts`, `FrameReader`), `api-keys.ts`, `error-codes.ts`, the binary Produce/Fetch bodies (`messages/binary.ts`, records by reference via `PartsWriter`) and the JSON control bodies (`messages/json.ts`). Then the broker TCP server (connection handling with in-order responses and backpressure, fetch purgatory, local metadata), the client (Connection, producer, consumer, AdminClient, murmur2 partitioner) and the `trib` CLI.
 - **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 
@@ -28,10 +20,10 @@
   - [x] `npm test` passes in CI (run 45074140211: check, integration and compose jobs green)
   - [x] `docker compose up` starts PostgreSQL and Redis
   - [x] The migration runner creates the schema from scratch
-- [ ] **Phase 1: Storage engine**
-  - [ ] A test appends 1,000,000 records across many segments, reopens the log, and reads back identical bytes
-  - [ ] Chopping random bytes off the tail makes recovery truncate to the last valid batch
-  - [ ] Retention deletes only closed segments
+- [x] **Phase 1: Storage engine**
+  - [x] A test appends 1,000,000 records across many segments, reopens the log, and reads back identical bytes (`packages/storage/test/million-records.test.ts`)
+  - [x] Chopping random bytes off the tail makes recovery truncate to the last valid batch (`recovery.test.ts`, 25 seeded runs)
+  - [x] Retention deletes only closed segments (`retention.test.ts`); CI run 45075616360 green
 - [ ] **Phase 2: Single broker over TCP**
   - [ ] A CLI round trip works
   - [ ] A 3-partition topic keeps per-key order across 100,000 records
