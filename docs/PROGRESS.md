@@ -3,10 +3,17 @@
 ## Resume here
 
 - **Current phase:** Phase 1: Storage engine, in progress. Phase 0 is done and tagged `phase-0`.
-- **Done so far (Phase 1):**
-  - `packages/protocol` has zig-zag varints, `BufferWriter`/`BufferReader` and `crc32`.
-  - `packages/protocol/src/record-batch.ts` has the record batch codec. It covers the 60-byte header with field offsets in `BatchField`, varint records, gzip (attributes bits 0-2), and CRC over attributes..end. It also has `validateBatch`, `stampBatch` (baseOffset/leaderEpoch, outside the CRC), `scanBatches` and `nextOffsetAfter`, plus async and sync encode/decode. Offsets, timestamps and producer ids are JS numbers (safe up to 2^53).
-- **Next step:** Phase 1, step 3: `packages/storage`, starting with segment files plus the sparse offset index (`NNNNNNNNNNNNNNNNNNNN.log` / `.index`, 8-byte entries of relative offset int32 and position int32). Then the partition log (per-partition append queue, LEO, segment roll on `segment.bytes`/`segment.ms`, reads by offset with `maxBytes` that always return at least one batch), then flush policy, retention, crash recovery with the `.clean-shutdown` marker, and `leader-epoch-checkpoint`.
+- **Done so far (Phase 1):** all Phase 1 code is in. Waiting on CI before ticking Phase 1 and tagging `phase-1`.
+  - `packages/protocol`: varints, `BufferWriter`/`BufferReader`, `crc32` and the record batch codec (`record-batch.ts`).
+  - `packages/storage`:
+    - `OffsetIndex`: sparse 8-byte entries, kept in memory and appended to file.
+    - `Segment`: `.log` + `.index`. It handles append, `locate`/`read` (whole batches, ≥1 batch, `maxOffset`), `truncateTo` (whole batches) and crash `recover` (lengths + CRC + offset continuity, truncate, rebuild index).
+    - `LeaderEpochCache`: the `leader-epoch-checkpoint` file, written atomically.
+    - `PartitionLog`: per-partition `SerialQueue`, `appendAsLeader` (stamps offset and epoch) / `appendAsFollower`, roll on `segment.bytes`/`segment.ms`, `read`, `truncateTo`, `deleteRetainedSegments` (time then size, closed segments only, prefix only), and a `flush.ms` timer (0 = fsync every append).
+    - `LogManager`: `topic-partition` dirs, `.clean-shutdown` marker, recovery when it is missing, retention timer.
+  - Tests: `million-records.test.ts` (Done-when 1), `recovery.test.ts` (Done-when 2: chop 1-400 bytes, 25 seeded runs) and `retention.test.ts` (Done-when 3).
+- **Next step:** Confirm CI is green, tick Phase 1, tag `phase-1`. Then Phase 2, step 1: the frame codec in `packages/protocol`, then API keys and error codes. Request header: int32 size | int16 apiKey | int16 apiVersion | int32 correlationId | int16 clientIdLength | clientId | body. Response header: int32 size | int32 correlationId | body. Also a frame reader that keeps a chunk list and enforces `socket.request.max.bytes`.
+- **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 
 ### Known issues

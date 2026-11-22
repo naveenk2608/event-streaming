@@ -16,6 +16,7 @@
   ],
   "dependencies": {
     "@tributary/common": "0.0.0",
-    "@tributary/protocol": "0.0.0"
+    "@tributary/protocol": "0.0.0",
+    "zod": "^4.6.7"
   }
 }

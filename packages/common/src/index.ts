@@ -9,3 +9,4 @@ export {
   type LoadConfigOptions,
 } from './config.js';
 export { delay, waitFor, type WaitForOptions } from './async.js';
+export { SerialQueue } from './serial-queue.js';
