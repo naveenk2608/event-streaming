@@ -3,8 +3,8 @@
 ## Resume here
 
 - **Current phase:** Phase 1: Storage engine, in progress. Phase 0 is done and tagged `phase-0`.
-- **Done so far (Phase 1):** none committed yet.
-- **Next step:** Phase 1, step 1: zig-zag varints, `BufferWriter`/`BufferReader` and CRC-32 in `packages/protocol`. Then the record batch codec (60-byte header, records, gzip), then segments, the sparse index, segment roll, reads, retention, recovery and flush policy in `packages/storage`.
+- **Done so far (Phase 1):** `packages/protocol` has zig-zag varints (`writeVarint`/`readVarint`, range ±(2^52−1)), `BufferWriter`/`BufferReader` (bounds-checked, int64 as safe JS numbers) and `crc32` (node:zlib).
+- **Next step:** Phase 1, step 2: the record batch codec in `packages/protocol/src/record-batch.ts`. That means the 60-byte header exactly as in the PLAN.md table, records with varint fields, gzip, CRC check, in-place stamping of baseOffset/leaderEpoch, and a batch iterator. Write round-trip and fast-check tests first.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 
 ### Known issues
