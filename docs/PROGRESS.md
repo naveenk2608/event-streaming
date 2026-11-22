@@ -2,23 +2,18 @@
 
 ## Resume here
 
-- **Current phase:** Phase 3: Cluster and controller, in progress. Phases 0-2 are done and tagged `phase-0`..`phase-2`.
-- **Done so far (Phase 3):** the in-process cluster and controller work. Every Phase 3 check passes in `tests/integration/cluster.test.ts`.
-  - `packages/controller`:
-    - `ControllerLease`: `SET NX PX`, Lua compare-and-set renew/release, monotonic deadline with a safety margin.
-    - `BrokerHeartbeat` + `liveBrokers`.
-    - `MetadataStore`: brokers, controller epoch bump, `withControllerEpoch` (locks the cluster row FOR UPDATE and aborts on a stale epoch), topics/partitions, `updatePartition` guarded by partition epoch.
-    - `assignReplicas` (random start, round robin) and `topic-config.ts` (validation).
-    - `Controller`: election plus a timed retry right after the lease expires, activation (epoch bump, load state, full LeaderAndIsr + UpdateMetadata), liveness loop, CreateTopics/DeleteTopics behind the epoch fence, `testHooks.beforeAction` fault injection, `pushMetadata()`.
-  - `packages/protocol`: LeaderAndIsr/UpdateMetadata JSON schemas.
-  - `packages/broker`: cluster mode only; the Phase 2 local metadata store is gone.
-    - `Broker.start` runs migrations, registers in PG, heartbeats, loads metadata from PG once, then follows UpdateMetadata.
-    - `applyLeaderAndIsr`/`applyUpdateMetadata` reject older controller epochs (`STALE_CONTROLLER_EPOCH`).
-    - CreateTopics/DeleteTopics go to the local controller or answer NOT_CONTROLLER.
-    - `crash()` exists for tests; `ConnectionPoolTransport` carries controller requests.
-  - The client `Producer` retries retriable errors with a metadata refresh until `delivery.timeout.ms`.
-  - `tests/helpers/cluster.ts` provides `startCluster({ brokers })`, `killBroker`, `stopBroker`, `restartBroker`, `waitForController` and `waitForTopic`, with a throwaway DB and a private Redis prefix per cluster.
-- **Next step:** Check the result of the container chaos run in GitHub Actions (`gh run list --workflow CI --event workflow_dispatch`). If it is green, tick Phase 3 and tag `phase-3`. If not, fix it from the broker logs printed in the job. The chaos harness (`tests/chaos/`, ADR 0003) uses `docker kill` and `docker pause` on the Compose cluster (`docker/docker-compose.yml --profile cluster`, image from `docker/Dockerfile`). Then Phase 4 (replication): replica fetchers, follower LEO tracking on the leader, HW = min LEO over the ISR, an `acks=all` produce purgatory with `min.insync.replicas`, AlterPartition, controller failover from the ISR, and leader-epoch truncation.
+- **Current phase:** Phase 4: Replication and failover, in progress. Phases 0-3 are done and tagged `phase-0`..`phase-3`.
+- **Done so far (Phase 4):** nothing committed yet.
+- **Phase 3 recap (for context):**
+  - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment and the `Controller`.
+  - Brokers run in cluster mode (PG + Redis) and apply LeaderAndIsr/UpdateMetadata only from current controller epochs.
+  - `tests/helpers/cluster.ts` is the in-process harness; `tests/chaos/` is the container harness (ADR 0003), run in CI with `gh workflow run CI --ref main`.
+- **Next step:** Phase 4, step 1: protocol schemas for AlterPartition (14) and OffsetsForLeaderEpoch (15), plus `liveLeaders` in LeaderAndIsr. Then:
+  1. Leader-side replica tracking in `Partition` (follower LEO from fetch offsets, Kafka-style lastCaughtUp time, HW = min LEO over the ISR, ISR shrink/expand proposals).
+  2. An `acks=all` produce purgatory with `min.insync.replicas`.
+  3. Controller AlterPartition and failover from the ISR.
+  4. Replica fetchers with leader-epoch truncation (high-watermark truncation kept as a mode, to reproduce the double-failure case).
+  5. Tests: an in-process verifier over 20 seeded leader kills, ISR shrink/expand, NOT_ENOUGH_REPLICAS, then the container versions.
 - **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode. The dev laptop has 7.7 GB RAM: building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
 
 ### Known issues
@@ -42,10 +37,10 @@
   - [x] A 3-partition topic keeps per-key order across 100,000 records
   - [x] An idle fetch returns after `maxWaitMs`
   - [x] A waiting fetch returns as soon as data arrives; CI run 45077108413 green
-- [ ] **Phase 3: Cluster and controller**
-  - [ ] Three brokers form a cluster and spread partitions evenly
-  - [ ] Killing the controller elects a new one within the lease period
-  - [ ] A paused-then-resumed old controller has its requests rejected
+- [x] **Phase 3: Cluster and controller**
+  - [x] Three brokers form a cluster and spread partitions evenly (`tests/integration/cluster.test.ts`)
+  - [x] Killing the controller elects a new one within the lease period (in-process with the real 10 s lease, and in containers: 9.07 s in CI run 45080129598)
+  - [x] A paused-then-resumed old controller has its requests rejected (in-process fault injection: broker and PostgreSQL fences; containers with `docker pause`: CI run 45080129598)
 - [ ] **Phase 4: Replication and failover**
   - [ ] The chaos verifier kills the leader during an `acks=all` load in 20 seeded runs and finds no lost acknowledged record
   - [ ] The ISR shrinks while a follower is paused and grows when it resumes
