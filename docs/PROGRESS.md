@@ -2,9 +2,17 @@
 
 ## Resume here
 
-- **Current phase:** Phase 0: Foundations, in progress.
-- **Done so far:** npm-workspaces monorepo with every package from the layout (plus `packages/common`), strict ESM TypeScript (`tsconfig.base.json`; root `tsconfig.json` typechecks from source via the `source` export condition; `tsconfig.build.json` builds with project references), ESLint flat config + Prettier, Vitest configs for unit / integration / chaos, and a smoke test per package. `npm run build`, `npm run typecheck`, `npm run lint` and `npm test` all pass.
-- **Next step:** Phase 0, step 2: the GitHub Actions workflow (`.github/workflows/ci.yml`). Then Docker Compose with PostgreSQL and Redis, then the pino logger, zod config loader and `waitFor` in `packages/common`, then the SQL migration runner in `packages/controller`.
+- **Current phase:** Phase 0: Foundations. All code is in; waiting on the first CI run before ticking it and tagging `phase-0`.
+- **Done so far:**
+  - npm-workspaces monorepo with every package from the layout, plus `packages/common` (ADR 0001).
+  - Strict ESM TypeScript. `tsconfig.base.json` holds the shared options. The root `tsconfig.json` typechecks from source through the `source` export condition, and `tsconfig.build.json` builds with project references.
+  - ESLint flat config and Prettier. `CLAUDE.md` and `docs/PLAN.md` are excluded from Prettier.
+  - Vitest configs: `vitest.config.ts` runs unit tests (`packages/*/test/*.test.ts`). `vitest.integration.config.ts` runs `*.int.test.ts` and `tests/integration`. `vitest.chaos.config.ts` runs `tests/chaos`.
+  - `packages/common` has `createLogger` (pino), `loadConfig` (zod; env `TRIB_*`, with `__` for nesting), `waitFor` and `delay`.
+  - Docker Compose (`docker/docker-compose.yml`) with PostgreSQL 17 and Redis 7.
+  - `packages/controller` has the migration runner (`runMigrations`, `npm run migrate`), with migrations in `packages/controller/migrations/`. `tests/helpers/pg.ts` creates throwaway databases.
+  - The CI workflow (`.github/workflows/ci.yml`) has jobs check, integration, compose and chaos (ADR 0002).
+- **Next step:** Confirm CI is green, tick Phase 0, tag `phase-0`. Then Phase 1, step 1: varint (zig-zag) and CRC-32 helpers in `packages/protocol`, with round-trip and fast-check tests.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 
 ### Known issues

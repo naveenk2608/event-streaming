@@ -1,2 +1,15 @@
 /** Metadata store, election, replica assignment and group coordinator. */
-export const packageName = '@tributary/controller';
+export {
+  coordinationConfigSchema,
+  DEFAULT_PG_URL,
+  DEFAULT_REDIS_URL,
+  type CoordinationConfig,
+} from './config.js';
+export {
+  defaultMigrationsDir,
+  loadMigrations,
+  runMigrations,
+  type Migration,
+  type RunMigrationsOptions,
+  type RunMigrationsResult,
+} from './migrate.js';

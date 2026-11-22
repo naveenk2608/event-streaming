@@ -487,7 +487,7 @@ The `bench/` load generator measures produce throughput (records and MB per seco
 
 ### CI
 
-GitHub Actions runs lint, typecheck and unit tests on every push, and integration tests on every pull request. The slower chaos suite runs nightly and on demand through `workflow_dispatch`.
+GitHub Actions runs lint, typecheck and unit tests on every push, and integration tests on every push to `main` and every pull request (ADR 0002). The slower chaos suite runs nightly and on demand through `workflow_dispatch`.
 
 ## Build roadmap
 

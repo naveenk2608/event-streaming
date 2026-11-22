@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * *' # nightly chaos suite
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  TRIB_PG_URL: postgres://tributary:tributary@localhost:5432/tributary
+  TRIB_REDIS_URL: redis://localhost:6379
+
+jobs:
+  check:
+    name: Lint, typecheck, build, unit tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
+  integration:
+    name: Integration tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: tributary
+          POSTGRES_PASSWORD: tributary
+          POSTGRES_DB: tributary
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tributary -d tributary"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:integration
+
+  compose:
+    name: Docker Compose stack and migrations from scratch
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: docker compose -f docker/docker-compose.yml up -d --wait
+      - run: npm run migrate
+      - name: Schema exists
+        run: |
+          docker compose -f docker/docker-compose.yml exec -T postgres \
+            psql -U tributary -d tributary -v ON_ERROR_STOP=1 \
+            -c "SELECT 1 FROM partitions LIMIT 1" -c "SELECT controller_epoch FROM cluster"
+      - if: always()
+        run: docker compose -f docker/docker-compose.yml down -v
+
+  chaos:
+    name: Chaos suite (Linux, Docker)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:chaos

@@ -12,18 +12,19 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b tsconfig.build.json",
+    "build": "tsc -b tsconfig.build.json && npm run build -w @tributary/dashboard",
     "typecheck": "tsc -p tsconfig.json && tsc -p packages/dashboard/tsconfig.json",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:chaos": "vitest run --config vitest.chaos.config.ts",
-    "migrate": "tsx packages/controller/src/bin/migrate.ts"
+    "migrate": "tsx --conditions=source packages/controller/src/bin/migrate.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.20.5",
+    "@types/pg": "^8.23.1",
     "@vitest/coverage-v8": "^5.1.1",
     "eslint": "^10.15.0",
     "eslint-config-prettier": "^10.1.8",
