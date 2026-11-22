@@ -6,4 +6,5 @@ export { MetadataCache, type CachedTopic, type MetadataSnapshot } from './metada
 export { Partition, type PartitionHooks, type PartitionState } from './partition.js';
 export { DelayedOperation, Purgatory } from './purgatory.js';
 export { fetchKey, ReplicaManager } from './replica-manager.js';
-export { parseTopicConfig, toLogConfig, topicConfigSchema, type TopicConfig } from './topic-config.js';
+export { toLogConfig } from './topic-log-config.js';
+export { ConnectionPoolTransport } from './controller-transport.js';

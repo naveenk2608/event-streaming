@@ -1,51 +1,116 @@
-import { createServer, type Server, type Socket } from 'node:net';
-import type { AddressInfo } from 'node:net';
-import { createLogger, type Logger } from '@tributary/common';
-import { ErrorCode, type CreateTopicsResponse, type TopicResult } from '@tributary/protocol';
+import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { Redis } from 'ioredis';
+import pg from 'pg';
+import { createLogger, SerialQueue, type Logger } from '@tributary/common';
+import {
+  BrokerHeartbeat,
+  Controller,
+  MetadataStore,
+  parseTopicConfig,
+  redisKeys,
+  runMigrations,
+  type CreateTopicSpec,
+  type RedisKeys,
+  type TopicConfig,
+} from '@tributary/controller';
+import {
+  ErrorCode,
+  type CreateTopicsResponse,
+  type LeaderAndIsrResponse,
+  type UpdateMetadataResponse,
+} from '@tributary/protocol';
+import type { leaderAndIsrRequestSchema, updateMetadataRequestSchema } from '@tributary/protocol';
 import { LogManager } from '@tributary/storage';
+import type { z } from 'zod';
 import { brokerConfigSchema, type BrokerConfig, type BrokerConfigInput } from './config.js';
 import { ClientConnection } from './connection.js';
+import { ConnectionPoolTransport } from './controller-transport.js';
 import { createRequestHandler, type BrokerRuntime } from './handlers.js';
-import { LocalMetadataStore, type StoredTopic } from './metadata/local-metadata-store.js';
 import { MetadataCache, type CachedTopic } from './metadata/metadata-cache.js';
 import { Partition } from './partition.js';
 import { ReplicaManager } from './replica-manager.js';
-import { parseTopicConfig, toLogConfig } from './topic-config.js';
+import { toLogConfig } from './topic-log-config.js';
+
+type LeaderAndIsr = z.output<typeof leaderAndIsrRequestSchema>;
+type UpdateMetadata = z.output<typeof updateMetadataRequestSchema>;
 
 export interface BrokerStartOptions {
   logger?: Logger;
 }
 
 /**
- * A single broker (Phase 2): partition logs, local topic metadata and the TCP server for Produce, Fetch,
- * ListOffsets, Metadata, CreateTopics and DeleteTopics.
+ * A broker in a cluster: partition logs, a metadata cache fed by the controller, heartbeats into Redis,
+ * and the controller code, which runs here while this broker holds the lease.
  */
 export class Broker {
   private readonly connections = new Set<ClientConnection>();
   private server: Server | undefined;
   private stopped = false;
+  private highestControllerEpoch = 0;
+  private readonly controlQueue = new SerialQueue();
   readonly metadata = new MetadataCache();
   readonly replicas: ReplicaManager;
+  readonly controller: Controller;
+  private readonly heartbeat: BrokerHeartbeat;
+  private readonly transport: ConnectionPoolTransport;
+  readonly keys: RedisKeys;
 
   private constructor(
     readonly config: BrokerConfig,
     readonly logger: Logger,
     readonly logs: LogManager,
-    private readonly store: LocalMetadataStore,
+    readonly store: MetadataStore,
+    private readonly pool: pg.Pool,
+    readonly redis: Redis,
   ) {
     this.replicas = new ReplicaManager(config.brokerId, this.metadata, logger);
+    this.keys = redisKeys(config.redisPrefix);
+    this.transport = new ConnectionPoolTransport(`controller-${config.brokerId}`);
+    this.heartbeat = new BrokerHeartbeat(
+      redis,
+      this.keys,
+      config.brokerId,
+      config.heartbeatIntervalMs,
+      config.heartbeatTtlMs,
+      logger,
+    );
+    this.controller = new Controller({
+      brokerId: config.brokerId,
+      store,
+      redis,
+      keys: this.keys,
+      transport: this.transport,
+      logger: logger.child({ component: 'controller' }),
+      timings: config.controller,
+      defaultReplicationFactor: config.defaultReplicationFactor,
+    });
   }
 
   static async start(input: BrokerConfigInput = {}, options: BrokerStartOptions = {}): Promise<Broker> {
     const config = brokerConfigSchema.parse(input);
     const logger =
       options.logger ?? createLogger({ name: 'broker', bindings: { brokerId: config.brokerId } });
+    const pool = new pg.Pool({ connectionString: config.pgUrl, max: 5 });
+    pool.on('error', (err) => logger.warn({ err }, 'idle PostgreSQL client error'));
+    const redis = new Redis(config.redisUrl, { maxRetriesPerRequest: 2, lazyConnect: true });
+    redis.on('error', (err) => logger.debug({ err }, 'Redis connection error'));
+    try {
+      await redis.connect();
+      if (config.runMigrations) await runMigrations(pool, { logger });
+    } catch (err) {
+      redis.disconnect();
+      await pool.end();
+      throw err;
+    }
+    const store = new MetadataStore(pool);
     const logs = await LogManager.open(config.dataDir, { config: config.log, logger });
-    const store = await LocalMetadataStore.open(config.dataDir);
-    const broker = new Broker(config, logger, logs, store);
-    for (const topic of store.topics()) await broker.openTopic(topic);
+    const broker = new Broker(config, logger, logs, store, pool, redis);
     await broker.listen();
-    broker.refreshMetadata();
+    await store.registerBroker(config.brokerId, broker.advertisedHost, broker.port);
+    broker.highestControllerEpoch = await store.controllerEpoch();
+    await broker.loadMetadataFromStore();
+    await broker.heartbeat.start();
+    broker.controller.start();
     logs.startRetention();
     logger.info({ port: broker.port, dataDir: config.dataDir }, 'broker started');
     return broker;
@@ -63,115 +128,130 @@ export class Broker {
     return this.config.advertisedHost ?? (this.config.host === '0.0.0.0' ? '127.0.0.1' : this.config.host);
   }
 
-  private async openTopic(topic: StoredTopic): Promise<void> {
-    const logConfig = toLogConfig(topic.config);
-    for (let p = 0; p < topic.partitionCount; p++) {
-      const log = await this.logs.getOrCreate(topic.name, p, logConfig);
-      const partition = new Partition(
-        topic.name,
-        p,
-        log,
-        this.brokerId,
-        { leader: this.brokerId, leaderEpoch: 0, replicas: [this.brokerId], isr: [this.brokerId] },
-        this.replicas.hooks,
-      );
-      this.replicas.add(partition);
-    }
-  }
-
-  private refreshMetadata(): void {
-    const topics: CachedTopic[] = this.store.topics().map((t) => ({
+  /** A starting broker loads metadata from PostgreSQL once, then follows the controller's UpdateMetadata. */
+  private async loadMetadataFromStore(): Promise<void> {
+    const [brokers, state, holder] = await Promise.all([
+      this.store.listBrokers(),
+      this.store.loadState(),
+      this.redis.get(this.keys.controller),
+    ]);
+    const topics: CachedTopic[] = state.topics.map((t) => ({
       name: t.name,
       topicId: t.topicId,
       replicationFactor: t.replicationFactor,
       config: t.config,
-      partitions: Array.from({ length: t.partitionCount }, (_, p) => {
-        const partition = this.replicas.get(t.name, p);
-        return {
-          partition: p,
+      partitions: state.partitions
+        .filter((p) => p.topic === t.name)
+        .map((p) => ({
+          partition: p.partition,
           errorCode: ErrorCode.NONE,
-          leader: this.brokerId,
-          leaderEpoch: partition?.leaderEpoch ?? 0,
-          replicas: [this.brokerId],
-          isr: [this.brokerId],
-        };
-      }),
+          leader: p.leader,
+          leaderEpoch: p.leaderEpoch,
+          replicas: p.replicas,
+          isr: p.isr,
+        })),
     }));
     this.metadata.update({
-      controllerId: this.brokerId,
-      controllerEpoch: 0,
-      brokers: [{ brokerId: this.brokerId, host: this.advertisedHost, port: this.port }],
+      controllerId: holder === null ? -1 : Number(holder),
+      controllerEpoch: this.highestControllerEpoch,
+      brokers,
       topics,
     });
   }
 
-  private async createTopics(req: {
-    topics: {
-      name: string;
-      partitions: number;
-      replicationFactor?: number;
-      config: Record<string, unknown>;
-    }[];
-  }): Promise<CreateTopicsResponse> {
-    const results: TopicResult[] = [];
-    const liveBrokers = 1;
-    for (const t of req.topics) {
-      const replicationFactor = t.replicationFactor ?? this.config.defaultReplicationFactor;
-      if (this.store.get(t.name)) {
-        results.push({ name: t.name, errorCode: ErrorCode.TOPIC_ALREADY_EXISTS, errorMessage: null });
-        continue;
-      }
-      if (replicationFactor > liveBrokers) {
-        results.push({
-          name: t.name,
-          errorCode: ErrorCode.INVALID_REQUEST,
-          errorMessage: `Replication factor ${replicationFactor} is larger than the ${liveBrokers} live broker(s)`,
-        });
-        continue;
-      }
-      let config;
-      try {
-        config = parseTopicConfig(t.config);
-      } catch (err) {
-        results.push({
-          name: t.name,
-          errorCode: ErrorCode.INVALID_REQUEST,
-          errorMessage: (err as Error).message,
-        });
-        continue;
-      }
-      const stored = await this.store.create({
-        name: t.name,
-        partitionCount: t.partitions,
-        replicationFactor,
-        config,
-      });
-      await this.openTopic(stored);
-      results.push({ name: t.name, errorCode: ErrorCode.NONE, errorMessage: null });
-      this.logger.info({ topic: t.name, partitions: t.partitions, replicationFactor }, 'created topic');
+  /** Rejects controller requests from an epoch older than the newest seen; returns false if stale. */
+  private acceptControllerEpoch(epoch: number): boolean {
+    if (epoch < this.highestControllerEpoch) {
+      this.logger.warn(
+        { epoch, highest: this.highestControllerEpoch },
+        'rejected request from a stale controller',
+      );
+      return false;
     }
-    this.refreshMetadata();
-    return { errorCode: ErrorCode.NONE, topics: results };
+    this.highestControllerEpoch = epoch;
+    return true;
   }
 
-  private async deleteTopics(req: { topics: string[] }): Promise<CreateTopicsResponse> {
-    const results: TopicResult[] = [];
-    for (const name of req.topics) {
-      const topic = this.store.get(name);
-      if (!topic) {
-        results.push({ name, errorCode: ErrorCode.UNKNOWN_TOPIC_OR_PARTITION, errorMessage: null });
-        continue;
+  /** LeaderAndIsr: lead or follow these partitions at these leader epochs; delete the listed replicas. */
+  applyLeaderAndIsr(req: LeaderAndIsr): Promise<LeaderAndIsrResponse> {
+    return this.controlQueue.run(async () => {
+      if (!this.acceptControllerEpoch(req.controllerEpoch)) {
+        return { errorCode: ErrorCode.STALE_CONTROLLER_EPOCH, partitions: [] };
       }
-      await this.store.delete(name);
-      for (let p = 0; p < topic.partitionCount; p++) {
-        this.replicas.remove(name, p);
-        await this.logs.delete(name, p);
+      const results: LeaderAndIsrResponse['partitions'] = [];
+      for (const p of req.partitions) {
+        if (!p.replicas.includes(this.brokerId)) continue;
+        const existing = this.replicas.get(p.topic, p.partition);
+        const state = {
+          leader: p.leader,
+          leaderEpoch: p.leaderEpoch,
+          replicas: p.replicas,
+          isr: p.isr,
+          partitionEpoch: p.partitionEpoch,
+        };
+        if (existing && p.leaderEpoch < existing.leaderEpoch) {
+          results.push({ topic: p.topic, partition: p.partition, errorCode: ErrorCode.FENCED_LEADER_EPOCH });
+          continue;
+        }
+        let config: TopicConfig = {};
+        try {
+          config = parseTopicConfig(p.config);
+        } catch (err) {
+          this.logger.warn({ err, topic: p.topic }, 'ignoring invalid topic config');
+        }
+        if (existing) {
+          existing.log.updateConfig(toLogConfig(config));
+          existing.updateState(state);
+        } else {
+          const log = await this.logs.getOrCreate(p.topic, p.partition, toLogConfig(config));
+          this.replicas.add(
+            new Partition(p.topic, p.partition, log, this.brokerId, state, this.replicas.hooks),
+          );
+        }
+        results.push({ topic: p.topic, partition: p.partition, errorCode: ErrorCode.NONE });
       }
-      results.push({ name, errorCode: ErrorCode.NONE, errorMessage: null });
-      this.logger.info({ topic: name }, 'deleted topic');
-    }
-    this.refreshMetadata();
-    return { errorCode: ErrorCode.NONE, topics: results };
+      for (const d of req.deletePartitions) {
+        this.replicas.remove(d.topic, d.partition);
+        await this.logs.delete(d.topic, d.partition);
+      }
+      return { errorCode: ErrorCode.NONE, partitions: results };
+    });
+  }
+
+  /** UpdateMetadata: replace the metadata cache with the controller's snapshot. */
+  applyUpdateMetadata(req: UpdateMetadata): Promise<UpdateMetadataResponse> {
+    return this.controlQueue.run(async () => {
+      if (!this.acceptControllerEpoch(req.controllerEpoch))
+        return { errorCode: ErrorCode.STALE_CONTROLLER_EPOCH };
+      this.metadata.update({
+        controllerId: req.controllerId,
+        controllerEpoch: req.controllerEpoch,
+        brokers: req.brokers,
+        topics: req.topics.map((t) => ({
+          name: t.name,
+          topicId: t.topicId,
+          replicationFactor: t.replicationFactor,
+          config: t.config as TopicConfig,
+          partitions: t.partitions.map((p) => ({
+            partition: p.partition,
+            errorCode: p.errorCode,
+            leader: p.leader,
+            leaderEpoch: p.leaderEpoch,
+            replicas: p.replicas,
+            isr: p.isr,
+          })),
+        })),
+      });
+      return { errorCode: ErrorCode.NONE };
+    });
+  }
+
+  private routeToController(
+    fn: (c: Controller) => Promise<CreateTopicsResponse>,
+  ): Promise<CreateTopicsResponse> {
+    if (!this.controller.isActive)
+      return Promise.resolve({ errorCode: ErrorCode.NOT_CONTROLLER, topics: [] });
+    return fn(this.controller);
   }
 
   private async listen(): Promise<void> {
@@ -180,8 +260,10 @@ export class Broker {
       logger: this.logger,
       metadata: this.metadata,
       replicas: this.replicas,
-      createTopics: (req) => this.createTopics(req),
-      deleteTopics: (req) => this.deleteTopics(req),
+      createTopics: (req) => this.routeToController((c) => c.createTopics(req.topics as CreateTopicSpec[])),
+      deleteTopics: (req) => this.routeToController((c) => c.deleteTopics(req.topics)),
+      leaderAndIsr: (req) => this.applyLeaderAndIsr(req),
+      updateMetadata: (req) => this.applyUpdateMetadata(req),
     };
     const handler = createRequestHandler(runtime);
     const server = createServer((socket: Socket) => {
@@ -207,16 +289,41 @@ export class Broker {
     });
   }
 
-  /** Stops accepting connections, answers parked requests, closes connections and logs. */
-  async stop(): Promise<void> {
-    if (this.stopped) return;
-    this.stopped = true;
+  private async closeNetwork(): Promise<void> {
     const server = this.server;
     const closed = server ? new Promise<void>((resolve) => server.close(() => resolve())) : Promise.resolve();
     this.replicas.fetchPurgatory.completeAll();
     for (const conn of this.connections) conn.close();
     await closed;
+    await this.transport.close();
+  }
+
+  /** Graceful stop: leave the cluster (heartbeat key removed, lease released), then close everything. */
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    await this.heartbeat.stop(true).catch(() => undefined);
+    await this.controller.stop();
+    await this.closeNetwork();
     await this.logs.close();
+    await this.redis.quit().catch(() => undefined);
+    await this.pool.end();
     this.logger.info('broker stopped');
+  }
+
+  /**
+   * Simulated crash for tests: timers stop and sockets drop, but the heartbeat key and controller lease are
+   * left to expire and no clean-shutdown marker is written.
+   */
+  async crash(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.controller.crash();
+    await this.heartbeat.stop(false);
+    await this.closeNetwork();
+    await this.logs.close({ clean: false });
+    this.redis.disconnect();
+    await this.pool.end();
+    this.logger.warn('broker crashed (simulated)');
   }
 }

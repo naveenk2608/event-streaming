@@ -8,7 +8,9 @@ import {
   type Acks,
   type RecordHeader,
 } from '@tributary/protocol';
+import { delay } from '@tributary/common';
 import { ClusterClient, type ClusterClientOptions } from './cluster.js';
+import { ConnectionClosedError } from './connection.js';
 import { partitionForKey } from './partitioner.js';
 
 export interface ProducerOptions {
@@ -16,6 +18,8 @@ export interface ProducerOptions {
   acks?: 0 | 1 | 'all';
   /** How long the leader may wait for replicas on acks=all. Default 30 000 ms. */
   timeoutMs?: number;
+  /** delivery.timeout.ms: give up retrying after this long. Default 120 000 ms. */
+  deliveryTimeoutMs?: number;
 }
 
 export interface ProducerRecord {
@@ -49,6 +53,7 @@ export class Producer {
   private readonly ownsCluster: boolean;
   private readonly acks: Acks;
   private readonly timeoutMs: number;
+  private readonly deliveryTimeoutMs: number;
   private roundRobin = 0;
 
   constructor(cluster: ClusterClient | ClusterClientOptions, options: ProducerOptions = {}) {
@@ -56,10 +61,30 @@ export class Producer {
     this.cluster = cluster instanceof ClusterClient ? cluster : new ClusterClient(cluster);
     this.acks = acksToWire(options.acks ?? 'all');
     this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.deliveryTimeoutMs = options.deliveryTimeoutMs ?? 120_000;
   }
 
-  /** Sends one record and resolves with its offset once the broker acknowledges it. */
+  /**
+   * Sends one record and resolves with its offset once the broker acknowledges it. Retriable errors (a
+   * moved leader, a lost connection) refresh metadata and retry until delivery.timeout.ms.
+   */
   async send(record: ProducerRecord): Promise<RecordMetadata> {
+    const deadline = Date.now() + this.deliveryTimeoutMs;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.sendOnce(record);
+      } catch (err) {
+        const retriable =
+          (err instanceof ProtocolError && err.retriable) || err instanceof ConnectionClosedError;
+        const backoff = Math.min(100 * 2 ** attempt, 1_000);
+        if (!retriable || Date.now() + backoff > deadline) throw err;
+        await this.cluster.refreshMetadata().catch(() => undefined);
+        await delay(backoff);
+      }
+    }
+  }
+
+  private async sendOnce(record: ProducerRecord): Promise<RecordMetadata> {
     const topic = await this.cluster.topic(record.topic);
     const key = toBuffer(record.key);
     const partition =
@@ -93,9 +118,6 @@ export class Producer {
     const result = res.topics[0]?.partitions[0];
     const code = result?.errorCode ?? res.errorCode;
     if (code !== ErrorCode.NONE || !result) {
-      if (code === ErrorCode.NOT_LEADER_OR_FOLLOWER || code === ErrorCode.UNKNOWN_TOPIC_OR_PARTITION) {
-        void this.cluster.refreshMetadata().catch(() => undefined);
-      }
       throw new ProtocolError(code, result?.errorMessage ?? `${record.topic}-${partition}`);
     }
     return { topic: record.topic, partition, offset: result.baseOffset };

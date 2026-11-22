@@ -1,7 +1,16 @@
 import { z } from 'zod';
-import { envInt } from '@tributary/common';
+import { envBoolean, envInt } from '@tributary/common';
+import { DEFAULT_CONTROLLER_TIMINGS, DEFAULT_PG_URL, DEFAULT_REDIS_URL } from '@tributary/controller';
 import { DEFAULT_MAX_FRAME_BYTES } from '@tributary/protocol';
 import { logConfigSchema } from '@tributary/storage';
+
+const controllerTimingsSchema = z.object({
+  leaseMs: envInt.positive().default(DEFAULT_CONTROLLER_TIMINGS.leaseMs),
+  leaseRenewMs: envInt.positive().default(DEFAULT_CONTROLLER_TIMINGS.leaseRenewMs),
+  electionIntervalMs: envInt.positive().default(DEFAULT_CONTROLLER_TIMINGS.electionIntervalMs),
+  livenessCheckMs: envInt.positive().default(DEFAULT_CONTROLLER_TIMINGS.livenessCheckMs),
+  requestTimeoutMs: envInt.positive().default(DEFAULT_CONTROLLER_TIMINGS.requestTimeoutMs),
+});
 
 /** Broker settings, loaded from TRIB_* environment variables (see loadConfig) or passed in by tests. */
 export const brokerConfigSchema = z.object({
@@ -10,9 +19,21 @@ export const brokerConfigSchema = z.object({
   host: z.string().default('127.0.0.1'),
   /** Client port; broker N uses 909N in Docker Compose. 0 picks a random free port. */
   port: envInt.min(0).max(65535).default(9091),
-  /** Address clients should use to reach this broker; defaults to host. */
+  /** Address other brokers and clients use to reach this broker; defaults to host. */
   advertisedHost: z.string().optional(),
   dataDir: z.string().default('./data/broker-1'),
+  /** PostgreSQL: durable cluster metadata and committed offsets. */
+  pgUrl: z.string().default(DEFAULT_PG_URL),
+  /** Redis: controller lease and heartbeats. */
+  redisUrl: z.string().default(DEFAULT_REDIS_URL),
+  /** Prefix of every Redis key; `trib` gives the names in docs/PLAN.md. */
+  redisPrefix: z.string().default('trib'),
+  /** Apply pending SQL migrations at startup (serialised by an advisory lock). */
+  runMigrations: envBoolean.default(true),
+  /** Heartbeat refresh interval and TTL (2 s and 6 s in the plan). */
+  heartbeatIntervalMs: envInt.positive().default(2_000),
+  heartbeatTtlMs: envInt.positive().default(6_000),
+  controller: controllerTimingsSchema.default(controllerTimingsSchema.parse({})),
   /** socket.request.max.bytes */
   socketRequestMaxBytes: envInt.positive().default(DEFAULT_MAX_FRAME_BYTES),
   /** Requests read from one connection but not yet answered before the broker stops reading. */

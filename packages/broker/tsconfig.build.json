@@ -19,6 +19,9 @@
     },
     {
       "path": "../controller/tsconfig.build.json"
+    },
+    {
+      "path": "../client/tsconfig.build.json"
     }
   ]
 }

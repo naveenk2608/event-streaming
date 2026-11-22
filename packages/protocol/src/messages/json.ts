@@ -135,3 +135,62 @@ export const listOffsetsResponseSchema = z.object({
   ),
 });
 export type ListOffsetsResponse = z.output<typeof listOffsetsResponseSchema>;
+
+// Controller -> broker requests. Every one carries the controller epoch, and brokers reject an epoch older
+// than the newest they have seen with STALE_CONTROLLER_EPOCH.
+
+const topicConfigRecord = z.record(z.string(), topicConfigValueSchema);
+
+// LeaderAndIsr (12) ----------------------------------------------------------------------------------
+
+export const leaderAndIsrPartitionSchema = z.object({
+  topic: z.string(),
+  partition: int,
+  topicId: z.string(),
+  /** −1 while offline. */
+  leader: int,
+  leaderEpoch: int,
+  isr: z.array(int),
+  replicas: z.array(int),
+  partitionEpoch: int,
+  /** The topic's settings, so the broker can open the log with them. */
+  config: topicConfigRecord.default({}),
+});
+export type LeaderAndIsrPartition = z.output<typeof leaderAndIsrPartitionSchema>;
+
+export const leaderAndIsrRequestSchema = z.object({
+  controllerId: int,
+  controllerEpoch: int,
+  partitions: z.array(leaderAndIsrPartitionSchema),
+  /** Replicas to stop and delete (their topic was deleted or they moved away). */
+  deletePartitions: z.array(z.object({ topic: z.string(), partition: int })).default([]),
+});
+export type LeaderAndIsrRequest = z.input<typeof leaderAndIsrRequestSchema>;
+
+export const leaderAndIsrResponseSchema = z.object({
+  errorCode,
+  partitions: z.array(z.object({ topic: z.string(), partition: int, errorCode })),
+});
+export type LeaderAndIsrResponse = z.output<typeof leaderAndIsrResponseSchema>;
+
+// UpdateMetadata (13) --------------------------------------------------------------------------------
+
+export const updateMetadataRequestSchema = z.object({
+  controllerId: int,
+  controllerEpoch: int,
+  /** Live brokers. */
+  brokers: z.array(brokerInfoSchema),
+  topics: z.array(
+    z.object({
+      name: z.string(),
+      topicId: z.string(),
+      replicationFactor: int,
+      config: topicConfigRecord.default({}),
+      partitions: z.array(partitionMetadataSchema.extend({ partitionEpoch: int.default(0) })),
+    }),
+  ),
+});
+export type UpdateMetadataRequest = z.input<typeof updateMetadataRequestSchema>;
+
+export const updateMetadataResponseSchema = z.object({ errorCode });
+export type UpdateMetadataResponse = z.output<typeof updateMetadataResponseSchema>;

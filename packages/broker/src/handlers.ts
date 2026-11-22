@@ -10,11 +10,15 @@ import {
   encodeProduceResponse,
   ErrorCode,
   isApiKey,
+  leaderAndIsrRequestSchema,
   listOffsetsRequestSchema,
   ListOffsetsTimestamp,
   MalformedFrameError,
   metadataRequestSchema,
+  updateMetadataRequestSchema,
   type CreateTopicsResponse,
+  type LeaderAndIsrResponse,
+  type UpdateMetadataResponse,
   type DecodedRequest,
   type FrameBody,
   type ListOffsetsResponse,
@@ -33,6 +37,10 @@ export interface BrokerRuntime {
   replicas: ReplicaManager;
   createTopics(request: ReturnType<typeof createTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
   deleteTopics(request: ReturnType<typeof deleteTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
+  leaderAndIsr(request: ReturnType<typeof leaderAndIsrRequestSchema.parse>): Promise<LeaderAndIsrResponse>;
+  updateMetadata(
+    request: ReturnType<typeof updateMetadataRequestSchema.parse>,
+  ): Promise<UpdateMetadataResponse>;
 }
 
 /** The smallest valid response body for each API, carrying only a top-level error. */
@@ -44,6 +52,10 @@ export function errorResponseBody(apiKey: number, errorCode: ErrorCode): FrameBo
       return encodeFetchResponse({ errorCode, topics: [] });
     case ApiKey.Metadata:
       return encodeJson({ errorCode, controllerId: -1, controllerEpoch: -1, brokers: [], topics: [] });
+    case ApiKey.LeaderAndIsr:
+      return encodeJson({ errorCode, partitions: [] });
+    case ApiKey.UpdateMetadata:
+      return encodeJson({ errorCode });
     default:
       return encodeJson({ errorCode, topics: [] });
   }
@@ -132,6 +144,14 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
         case ApiKey.DeleteTopics: {
           const req = decodeJson(deleteTopicsRequestSchema, request.body, 'DeleteTopics request');
           return encodeJson(await rt.deleteTopics(req));
+        }
+        case ApiKey.LeaderAndIsr: {
+          const req = decodeJson(leaderAndIsrRequestSchema, request.body, 'LeaderAndIsr request');
+          return encodeJson(await rt.leaderAndIsr(req));
+        }
+        case ApiKey.UpdateMetadata: {
+          const req = decodeJson(updateMetadataRequestSchema, request.body, 'UpdateMetadata request');
+          return encodeJson(await rt.updateMetadata(req));
         }
         default:
           return errorResponseBody(request.apiKey, ErrorCode.INVALID_REQUEST);

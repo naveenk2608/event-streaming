@@ -1,5 +1,5 @@
 import type { BrokerInfo, PartitionMetadata } from '@tributary/protocol';
-import type { TopicConfig } from '../topic-config.js';
+import type { TopicConfig } from '@tributary/controller';
 
 export interface CachedTopic {
   name: string;

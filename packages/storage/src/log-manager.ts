@@ -154,13 +154,17 @@ export class LogManager {
     this.retentionTimer.unref();
   }
 
-  /** Flushes and closes every log, then writes the clean-shutdown marker. */
-  async close(): Promise<void> {
+  /**
+   * Flushes and closes every log, then writes the clean-shutdown marker. With `clean: false` (simulated
+   * crashes in tests) the marker is not written, so the next open runs recovery.
+   */
+  async close(options: { clean?: boolean } = {}): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     if (this.retentionTimer) clearInterval(this.retentionTimer);
     for (const log of this.logs.values()) await log.close();
     this.logs.clear();
+    if (options.clean === false) return;
     const marker = await open(join(this.dataDir, CLEAN_SHUTDOWN_FILE), 'w');
     await marker.sync();
     await marker.close();

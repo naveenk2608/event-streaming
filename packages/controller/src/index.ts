@@ -1,10 +1,29 @@
 /** Metadata store, election, replica assignment and group coordinator. */
+export { assignReplicas } from './assignment.js';
 export {
   coordinationConfigSchema,
   DEFAULT_PG_URL,
   DEFAULT_REDIS_URL,
   type CoordinationConfig,
 } from './config.js';
+export {
+  Controller,
+  DEFAULT_CONTROLLER_TIMINGS,
+  NotControllerError,
+  type BrokerTransport,
+  type ControllerOptions,
+  type ControllerTimings,
+  type CreateTopicSpec,
+} from './controller.js';
+export { BrokerHeartbeat, liveBrokers } from './heartbeat.js';
+export { ControllerLease } from './lease.js';
+export {
+  MetadataStore,
+  StaleControllerEpochError,
+  type ClusterState,
+  type PartitionRow,
+  type TopicRow,
+} from './metadata-store.js';
 export {
   defaultMigrationsDir,
   loadMigrations,
@@ -13,3 +32,5 @@ export {
   type RunMigrationsOptions,
   type RunMigrationsResult,
 } from './migrate.js';
+export { redisKeys, type RedisKeys } from './redis-keys.js';
+export { parseTopicConfig, topicConfigSchema, type TopicConfig } from './topic-config.js';

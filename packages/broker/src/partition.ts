@@ -12,6 +12,8 @@ export interface PartitionState {
   leaderEpoch: number;
   replicas: number[];
   isr: number[];
+  /** Bumps on every leader or ISR change; AlterPartition proposals carry it. */
+  partitionEpoch: number;
 }
 
 /**

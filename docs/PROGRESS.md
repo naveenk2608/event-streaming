@@ -3,8 +3,22 @@
 ## Resume here
 
 - **Current phase:** Phase 3: Cluster and controller, in progress. Phases 0-2 are done and tagged `phase-0`..`phase-2`.
-- **Done so far (Phase 3):** nothing yet. Phase 2 left a single broker with local metadata (`LocalMetadataStore`), which Phase 3 replaces with PostgreSQL metadata and a controller.
-- **Next step:** Confirm CI is green, tick Phase 2, tag `phase-2`. Then Phase 3, step 1: write the paused-controller fencing test first (it will need brokers in containers + `docker pause` in CI; locally, an in-process "paused" controller can be simulated by stopping its lease renewal and event loop work). Then the Redis lease with compare-and-set renewal, broker registration + heartbeats, controller epoch in PostgreSQL, replica assignment, LeaderAndIsr / UpdateMetadata, the metadata cache on every broker, and clients that refresh on `NOT_LEADER_OR_FOLLOWER`.
+- **Done so far (Phase 3):** the in-process cluster and controller work. Every Phase 3 check passes in `tests/integration/cluster.test.ts`.
+  - `packages/controller`:
+    - `ControllerLease`: `SET NX PX`, Lua compare-and-set renew/release, monotonic deadline with a safety margin.
+    - `BrokerHeartbeat` + `liveBrokers`.
+    - `MetadataStore`: brokers, controller epoch bump, `withControllerEpoch` (locks the cluster row FOR UPDATE and aborts on a stale epoch), topics/partitions, `updatePartition` guarded by partition epoch.
+    - `assignReplicas` (random start, round robin) and `topic-config.ts` (validation).
+    - `Controller`: election plus a timed retry right after the lease expires, activation (epoch bump, load state, full LeaderAndIsr + UpdateMetadata), liveness loop, CreateTopics/DeleteTopics behind the epoch fence, `testHooks.beforeAction` fault injection, `pushMetadata()`.
+  - `packages/protocol`: LeaderAndIsr/UpdateMetadata JSON schemas.
+  - `packages/broker`: cluster mode only; the Phase 2 local metadata store is gone.
+    - `Broker.start` runs migrations, registers in PG, heartbeats, loads metadata from PG once, then follows UpdateMetadata.
+    - `applyLeaderAndIsr`/`applyUpdateMetadata` reject older controller epochs (`STALE_CONTROLLER_EPOCH`).
+    - CreateTopics/DeleteTopics go to the local controller or answer NOT_CONTROLLER.
+    - `crash()` exists for tests; `ConnectionPoolTransport` carries controller requests.
+  - The client `Producer` retries retriable errors with a metadata refresh until `delivery.timeout.ms`.
+  - `tests/helpers/cluster.ts` provides `startCluster({ brokers })`, `killBroker`, `stopBroker`, `restartBroker`, `waitForController` and `waitForTopic`, with a throwaway DB and a private Redis prefix per cluster.
+- **Next step:** Phase 3, step 2: the broker Docker image (`docker/Dockerfile`) and a 3-broker Compose stack (brokers on 9091-9093, metrics ports reserved 9401-9403). Then the container chaos harness (`tests/chaos/`) that uses `docker kill` and `docker pause`. First chaos test: pause the controller's container past its lease, unpause, and check that it is fenced. Run it through `workflow_dispatch` on GitHub Actions (Linux). Record ADR 0003 (chaos tests run brokers in containers and pause them with `docker pause`, per the user's instruction). Then tick Phase 3 and tag it.
 - **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 

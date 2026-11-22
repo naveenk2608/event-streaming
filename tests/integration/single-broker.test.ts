@@ -15,7 +15,7 @@ import {
   ProtocolError,
   scanBatches,
 } from '@tributary/protocol';
-import { startSingleBroker, type RunningBroker } from '../helpers/single-broker.js';
+import { startCluster, type TestCluster } from '../helpers/cluster.js';
 
 function capture(): { stream: Writable; text: () => string } {
   const chunks: string[] = [];
@@ -31,22 +31,22 @@ function capture(): { stream: Writable; text: () => string } {
 }
 
 describe('single broker over TCP', () => {
-  let node: RunningBroker;
+  let tc: TestCluster;
   let cluster: ClusterClient;
   let admin: AdminClient;
 
   beforeEach(async () => {
-    node = await startSingleBroker();
-    cluster = new ClusterClient({ bootstrap: node.bootstrap, clientId: 'test' });
+    tc = await startCluster({ brokers: 1 });
+    cluster = new ClusterClient({ bootstrap: tc.bootstrap, clientId: 'test' });
     admin = new AdminClient(cluster);
   });
   afterEach(async () => {
     await cluster.close();
-    await node.stop();
+    await tc.stop();
   });
 
   it('round-trips records through the trib CLI', async () => {
-    const env = { TRIB_BOOTSTRAP: node.bootstrap };
+    const env = { TRIB_BOOTSTRAP: tc.bootstrap };
     const io = () => ({ out: capture(), err: capture() });
     const runCli = async (args: string[]) => {
       const { out, err } = io();
@@ -174,7 +174,7 @@ describe('single broker over TCP', () => {
       await admin.createTopic({ name: 'poll', partitions: 1, replicationFactor: 1 });
       const fetchConn = await BrokerConnection.connect({
         host: '127.0.0.1',
-        port: node.broker.port,
+        port: tc.broker(1).port,
         clientId: 'f',
       });
       try {
@@ -209,7 +209,9 @@ describe('single broker over TCP', () => {
         ['badcfg', ErrorCode.INVALID_REQUEST],
       ]);
       expect(results[1]?.errorMessage).toMatch(/Replication factor 3/);
-      await expect(new Producer(cluster).send({ topic: 'nope', value: 'x' })).rejects.toThrow(ProtocolError);
+      await expect(
+        new Producer(cluster, { deliveryTimeoutMs: 500 }).send({ topic: 'nope', value: 'x' }),
+      ).rejects.toThrow(ProtocolError);
     });
 
     it('rejects a corrupt batch with CORRUPT_MESSAGE and accepts acks=0 without a response', async () => {
@@ -268,16 +270,18 @@ describe('single broker over TCP', () => {
     const producer = new Producer(cluster);
     await producer.send({ topic: 'durable', key: 'a', value: 'before restart', partition: 1 });
     await cluster.close();
-    await node.broker.stop();
+    await tc.restartBroker(1);
+    await tc.waitForController();
+    await tc.waitForTopic('durable', 2);
 
-    const { Broker } = await import('@tributary/broker');
-    const restarted = await Broker.start({ brokerId: 1, port: 0, dataDir: node.dataDir });
-    node = { ...node, broker: restarted, bootstrap: `127.0.0.1:${restarted.port}` };
-    cluster = new ClusterClient({ bootstrap: node.bootstrap });
+    cluster = new ClusterClient({ bootstrap: tc.bootstrap });
     admin = new AdminClient(cluster);
     const consumer = new Consumer(cluster, { autoOffsetReset: 'earliest' });
     consumer.assign([{ topic: 'durable', partition: 1 }]);
-    const records = await consumer.poll(100);
+    const records = await waitFor(async () => {
+      const got = await consumer.poll(100);
+      return got.length > 0 ? got : undefined;
+    });
     expect(records.map((r) => r.value?.toString())).toEqual(['before restart']);
   });
 });
