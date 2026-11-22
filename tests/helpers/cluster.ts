@@ -26,9 +26,14 @@ export interface ClusterOptions {
   controller?: Partial<ControllerTimings>;
   heartbeatIntervalMs?: number;
   heartbeatTtlMs?: number;
+  /** Replication settings; defaults to short lag and wait times. */
+  replication?: Partial<NonNullable<BrokerConfigInput['replication']>>;
   /** Extra settings for every broker. */
   brokerConfig?: Partial<BrokerConfigInput>;
 }
+
+/** Short replication timings for tests. */
+export const FAST_REPLICATION = { lagTimeMaxMs: 1_500, fetchMaxWaitMs: 200 };
 
 /**
  * A cluster of in-process brokers sharing a throwaway PostgreSQL database and a private Redis key prefix,
@@ -61,6 +66,7 @@ export class TestCluster {
       heartbeatIntervalMs: options.heartbeatIntervalMs ?? 300,
       heartbeatTtlMs: options.heartbeatTtlMs ?? 1_500,
       controller: { ...FAST_CONTROLLER_TIMINGS, ...options.controller },
+      replication: { ...FAST_REPLICATION, ...options.replication },
       ...options.brokerConfig,
     });
     try {

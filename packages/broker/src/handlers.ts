@@ -10,13 +10,17 @@ import {
   encodeProduceResponse,
   ErrorCode,
   isApiKey,
+  alterPartitionRequestSchema,
   leaderAndIsrRequestSchema,
+  offsetsForLeaderEpochRequestSchema,
   listOffsetsRequestSchema,
   ListOffsetsTimestamp,
   MalformedFrameError,
   metadataRequestSchema,
   updateMetadataRequestSchema,
+  type AlterPartitionResponse,
   type CreateTopicsResponse,
+  type OffsetsForLeaderEpochResponse,
   type LeaderAndIsrResponse,
   type UpdateMetadataResponse,
   type DecodedRequest,
@@ -38,6 +42,12 @@ export interface BrokerRuntime {
   createTopics(request: ReturnType<typeof createTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
   deleteTopics(request: ReturnType<typeof deleteTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
   leaderAndIsr(request: ReturnType<typeof leaderAndIsrRequestSchema.parse>): Promise<LeaderAndIsrResponse>;
+  alterPartition(
+    request: ReturnType<typeof alterPartitionRequestSchema.parse>,
+  ): Promise<AlterPartitionResponse>;
+  offsetsForLeaderEpoch(
+    request: ReturnType<typeof offsetsForLeaderEpochRequestSchema.parse>,
+  ): OffsetsForLeaderEpochResponse;
   updateMetadata(
     request: ReturnType<typeof updateMetadataRequestSchema.parse>,
   ): Promise<UpdateMetadataResponse>;
@@ -56,6 +66,15 @@ export function errorResponseBody(apiKey: number, errorCode: ErrorCode): FrameBo
       return encodeJson({ errorCode, partitions: [] });
     case ApiKey.UpdateMetadata:
       return encodeJson({ errorCode });
+    case ApiKey.AlterPartition:
+      return encodeJson({
+        errorCode,
+        errorMessage: null,
+        leader: -1,
+        leaderEpoch: -1,
+        isr: [],
+        partitionEpoch: -1,
+      });
     default:
       return encodeJson({ errorCode, topics: [] });
   }
@@ -148,6 +167,18 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
         case ApiKey.LeaderAndIsr: {
           const req = decodeJson(leaderAndIsrRequestSchema, request.body, 'LeaderAndIsr request');
           return encodeJson(await rt.leaderAndIsr(req));
+        }
+        case ApiKey.AlterPartition: {
+          const req = decodeJson(alterPartitionRequestSchema, request.body, 'AlterPartition request');
+          return encodeJson(await rt.alterPartition(req));
+        }
+        case ApiKey.OffsetsForLeaderEpoch: {
+          const req = decodeJson(
+            offsetsForLeaderEpochRequestSchema,
+            request.body,
+            'OffsetsForLeaderEpoch request',
+          );
+          return encodeJson(rt.offsetsForLeaderEpoch(req));
         }
         case ApiKey.UpdateMetadata: {
           const req = decodeJson(updateMetadataRequestSchema, request.body, 'UpdateMetadata request');

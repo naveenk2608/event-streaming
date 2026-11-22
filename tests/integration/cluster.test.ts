@@ -70,9 +70,11 @@ describe('cluster and controller', () => {
     for (let p = 0; p < 6; p++) await producer.send({ topic: 'orders', partition: p, value: `p${p}` });
     const consumer = new Consumer(client, { autoOffsetReset: 'earliest' });
     consumer.assign(Array.from({ length: 6 }, (_, partition) => ({ topic: 'orders', partition })));
-    const got = await waitFor(async () => {
-      const r = await consumer.poll(200);
-      return r.length === 6 ? r : undefined;
+    // Records become visible as the high watermark advances, so they may arrive over several polls.
+    const got: Awaited<ReturnType<typeof consumer.poll>> = [];
+    await waitFor(async () => {
+      got.push(...(await consumer.poll(200)));
+      return got.length >= 6;
     });
     expect(got.map((r) => r.value?.toString()).sort()).toEqual(['p0', 'p1', 'p2', 'p3', 'p4', 'p5']);
   });

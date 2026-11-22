@@ -14,7 +14,13 @@ import {
   type TopicConfig,
 } from '@tributary/controller';
 import {
+  alterPartitionResponseSchema,
+  ApiKey,
+  decodeJson,
+  encodeJson,
   ErrorCode,
+  type AlterPartitionResponse,
+  type BrokerInfo,
   type CreateTopicsResponse,
   type LeaderAndIsrResponse,
   type UpdateMetadataResponse,
@@ -27,7 +33,8 @@ import { ClientConnection } from './connection.js';
 import { ConnectionPoolTransport } from './controller-transport.js';
 import { createRequestHandler, type BrokerRuntime } from './handlers.js';
 import { MetadataCache, type CachedTopic } from './metadata/metadata-cache.js';
-import { Partition } from './partition.js';
+import { Partition, type PartitionState } from './partition.js';
+import { ReplicaFetcherManager } from './replica-fetcher.js';
 import { ReplicaManager } from './replica-manager.js';
 import { toLogConfig } from './topic-log-config.js';
 
@@ -50,6 +57,7 @@ export class Broker {
   private readonly controlQueue = new SerialQueue();
   readonly metadata = new MetadataCache();
   readonly replicas: ReplicaManager;
+  readonly fetchers: ReplicaFetcherManager;
   readonly controller: Controller;
   private readonly heartbeat: BrokerHeartbeat;
   private readonly transport: ConnectionPoolTransport;
@@ -64,6 +72,13 @@ export class Broker {
     readonly redis: Redis,
   ) {
     this.replicas = new ReplicaManager(config.brokerId, this.metadata, logger);
+    this.fetchers = new ReplicaFetcherManager({
+      brokerId: config.brokerId,
+      logger: logger.child({ component: 'replica-fetcher' }),
+      fetchMaxWaitMs: config.replication.fetchMaxWaitMs,
+      fetchMaxBytes: config.replication.fetchMaxBytes,
+      truncation: config.replication.truncation,
+    });
     this.keys = redisKeys(config.redisPrefix);
     this.transport = new ConnectionPoolTransport(`controller-${config.brokerId}`);
     this.heartbeat = new BrokerHeartbeat(
@@ -118,6 +133,7 @@ export class Broker {
     broker.highestControllerEpoch = await store.controllerEpoch();
     await broker.loadMetadataFromStore();
     await broker.heartbeat.start();
+    broker.replicas.startIsrChecks(config.replication.lagTimeMaxMs);
     broker.controller.start();
     logs.startRetention();
     logger.info({ port: broker.port, dataDir: config.dataDir }, 'broker started');
@@ -187,10 +203,11 @@ export class Broker {
         return { errorCode: ErrorCode.STALE_CONTROLLER_EPOCH, partitions: [] };
       }
       const results: LeaderAndIsrResponse['partitions'] = [];
+      const leaders = new Map<number, BrokerInfo>(req.liveLeaders.map((b) => [b.brokerId, b]));
       for (const p of req.partitions) {
         if (!p.replicas.includes(this.brokerId)) continue;
         const existing = this.replicas.get(p.topic, p.partition);
-        const state = {
+        const state: PartitionState = {
           leader: p.leader,
           leaderEpoch: p.leaderEpoch,
           replicas: p.replicas,
@@ -207,18 +224,40 @@ export class Broker {
         } catch (err) {
           this.logger.warn({ err, topic: p.topic }, 'ignoring invalid topic config');
         }
+        const minInsync = config['min.insync.replicas'] ?? this.config.replication.minInsyncReplicas;
+        let partition = existing;
+        const epochChanged = !existing || existing.leaderEpoch !== p.leaderEpoch;
         if (existing) {
           existing.log.updateConfig(toLogConfig(config));
+          existing.setMinInsyncReplicas(minInsync);
           existing.updateState(state);
         } else {
           const log = await this.logs.getOrCreate(p.topic, p.partition, toLogConfig(config));
-          this.replicas.add(
-            new Partition(p.topic, p.partition, log, this.brokerId, state, this.replicas.hooks),
-          );
+          partition = new Partition(p.topic, p.partition, log, this.brokerId, state, {
+            replicaLagTimeMaxMs: this.config.replication.lagTimeMaxMs,
+            minInsyncReplicas: minInsync,
+            proposeIsr: (part, newIsr) => this.proposeIsr(part, newIsr),
+            hooks: this.replicas.hooks,
+          });
+          this.replicas.add(partition);
+        }
+        const part = partition as Partition;
+        if (p.leader === this.brokerId || p.leader < 0) {
+          this.fetchers.unassign(part.key);
+        } else {
+          const leader =
+            leaders.get(p.leader) ?? this.metadata.brokers().find((b) => b.brokerId === p.leader);
+          if (leader) this.fetchers.assign(part, leader, epochChanged);
+          else
+            this.logger.warn(
+              { topic: p.topic, partition: p.partition, leader: p.leader },
+              'leader address unknown',
+            );
         }
         results.push({ topic: p.topic, partition: p.partition, errorCode: ErrorCode.NONE });
       }
       for (const d of req.deletePartitions) {
+        this.fetchers.unassign(`${d.topic}:${d.partition}`);
         this.replicas.remove(d.topic, d.partition);
         await this.logs.delete(d.topic, d.partition);
       }
@@ -254,6 +293,53 @@ export class Broker {
     });
   }
 
+  /**
+   * Sends a leader's ISR proposal to the controller and applies the result. Rejections leave the state
+   * alone: the next check proposes again, or the controller's next LeaderAndIsr settles it.
+   */
+  private async proposeIsr(partition: Partition, newIsr: number[]): Promise<void> {
+    const state = partition.currentState;
+    const controllerId = this.metadata.controllerId;
+    const controller = this.metadata.brokers().find((b) => b.brokerId === controllerId);
+    if (!controller) return;
+    let res: AlterPartitionResponse;
+    try {
+      const body = await this.transport.send(
+        controller,
+        ApiKey.AlterPartition,
+        encodeJson({
+          brokerId: this.brokerId,
+          topic: partition.topic,
+          partition: partition.partition,
+          leaderEpoch: state.leaderEpoch,
+          partitionEpoch: state.partitionEpoch,
+          newIsr,
+        }),
+        this.config.controller.requestTimeoutMs,
+      );
+      res = decodeJson(alterPartitionResponseSchema, body, 'AlterPartition response');
+    } catch (err) {
+      this.logger.debug({ err, partition: partition.key }, 'AlterPartition request failed');
+      return;
+    }
+    const sameLeadership = res.leader === state.leader && res.leaderEpoch === partition.leaderEpoch;
+    if ((res.errorCode === ErrorCode.NONE || res.errorCode === ErrorCode.INVALID_REQUEST) && sameLeadership) {
+      if (res.partitionEpoch > partition.currentState.partitionEpoch) {
+        partition.updateState({
+          ...partition.currentState,
+          isr: res.isr,
+          partitionEpoch: res.partitionEpoch,
+        });
+      }
+    }
+    if (res.errorCode !== ErrorCode.NONE) {
+      this.logger.debug(
+        { partition: partition.key, errorCode: res.errorCode, errorMessage: res.errorMessage },
+        'AlterPartition rejected',
+      );
+    }
+  }
+
   private routeToController(
     fn: (c: Controller) => Promise<CreateTopicsResponse>,
   ): Promise<CreateTopicsResponse> {
@@ -272,6 +358,18 @@ export class Broker {
       deleteTopics: (req) => this.routeToController((c) => c.deleteTopics(req.topics)),
       leaderAndIsr: (req) => this.applyLeaderAndIsr(req),
       updateMetadata: (req) => this.applyUpdateMetadata(req),
+      alterPartition: (req) =>
+        this.controller.isActive
+          ? this.controller.alterPartition(req)
+          : Promise.resolve({
+              errorCode: ErrorCode.NOT_CONTROLLER,
+              errorMessage: null,
+              leader: -1,
+              leaderEpoch: -1,
+              isr: [],
+              partitionEpoch: -1,
+            }),
+      offsetsForLeaderEpoch: (req) => this.replicas.offsetsForLeaderEpoch(req),
     };
     const handler = createRequestHandler(runtime);
     const server = createServer((socket: Socket) => {
@@ -300,7 +398,10 @@ export class Broker {
   private async closeNetwork(): Promise<void> {
     const server = this.server;
     const closed = server ? new Promise<void>((resolve) => server.close(() => resolve())) : Promise.resolve();
+    this.replicas.stopIsrChecks();
+    await this.fetchers.stopAll();
     this.replicas.fetchPurgatory.completeAll();
+    this.replicas.producePurgatory.completeAll();
     for (const conn of this.connections) conn.close();
     await closed;
     await this.transport.close();

@@ -12,6 +12,22 @@ const controllerTimingsSchema = z.object({
   requestTimeoutMs: envInt.positive().default(DEFAULT_CONTROLLER_TIMINGS.requestTimeoutMs),
 });
 
+const replicationSchema = z.object({
+  /** replica.lag.time.max.ms: how long a follower may go without catching up before it leaves the ISR. */
+  lagTimeMaxMs: envInt.positive().default(10_000),
+  /** replica.fetch.max.wait.ms: long-poll wait for follower fetches. */
+  fetchMaxWaitMs: envInt.positive().default(500),
+  /** Bytes per follower fetch. */
+  fetchMaxBytes: envInt.positive().default(10 * 1024 * 1024),
+  /** min.insync.replicas default; a topic can override it. Capped at the replication factor (ADR 0004). */
+  minInsyncReplicas: envInt.positive().default(2),
+  /**
+   * How a follower finds where its log diverges from a new leader: leader-epoch truncation (safe), or the
+   * older truncate-to-high-watermark rule, kept so a test can reproduce the double-failure case it loses.
+   */
+  truncation: z.enum(['leaderEpoch', 'highWatermark']).default('leaderEpoch'),
+});
+
 /** Broker settings, loaded from TRIB_* environment variables (see loadConfig) or passed in by tests. */
 export const brokerConfigSchema = z.object({
   brokerId: envInt.min(0).default(1),
@@ -34,6 +50,7 @@ export const brokerConfigSchema = z.object({
   heartbeatIntervalMs: envInt.positive().default(2_000),
   heartbeatTtlMs: envInt.positive().default(6_000),
   controller: controllerTimingsSchema.default(controllerTimingsSchema.parse({})),
+  replication: replicationSchema.default(replicationSchema.parse({})),
   /** socket.request.max.bytes */
   socketRequestMaxBytes: envInt.positive().default(DEFAULT_MAX_FRAME_BYTES),
   /** Requests read from one connection but not yet answered before the broker stops reading. */

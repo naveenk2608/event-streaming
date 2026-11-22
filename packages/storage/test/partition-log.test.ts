@@ -191,3 +191,22 @@ describe('PartitionLog', () => {
     expect((log as unknown as { active: { isDirty: boolean } }).active.isDirty).toBe(false);
   });
 });
+
+describe('PartitionLog.truncateFullyAndStartAt', () => {
+  it('drops everything and continues from the new start offset', async () => {
+    const dir = await tempDir();
+    const log = await PartitionLog.open(dir.path);
+    try {
+      for (let i = 0; i < 3; i++) await log.appendAsLeader(makeBatch(2), 1);
+      await log.truncateFullyAndStartAt(500);
+      expect([log.logStartOffset, log.logEndOffset]).toEqual([500, 500]);
+      expect(log.epochs.entries()).toEqual([]);
+      const next = await log.appendAsLeader(makeBatch(1), 2);
+      expect(next.baseOffset).toBe(500);
+      await expect(log.read(0, { maxBytes: 100 })).rejects.toBeInstanceOf(OffsetOutOfRangeError);
+    } finally {
+      await log.close();
+      await dir.cleanup();
+    }
+  });
+});

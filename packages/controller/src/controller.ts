@@ -8,6 +8,7 @@ import {
   ErrorCode,
   leaderAndIsrResponseSchema,
   updateMetadataResponseSchema,
+  type AlterPartitionResponse,
   type BrokerInfo,
   type CreateTopicsResponse,
   type LeaderAndIsrRequest,
@@ -97,6 +98,8 @@ export class Controller {
   private topics = new Map<string, TopicRow>();
   private partitions = new Map<string, PartitionRow>();
   private readonly resync = new Set<number>();
+  /** Requests to one broker go out in order, so it never applies an older snapshot after a newer one. */
+  private readonly brokerQueues = new Map<number, SerialQueue>();
 
   /** Test-only fault injection: runs after the lease check, before the action (simulates a pause there). */
   readonly testHooks: { beforeAction?: (action: string) => Promise<void> } = {};
@@ -260,6 +263,10 @@ export class Controller {
         };
       }),
       deletePartitions: deletes,
+      liveLeaders: [...new Set(rows.map((p) => p.leader))].flatMap((id) => {
+        const b = this.live.has(id) ? this.brokers.get(id) : undefined;
+        return b ? [b] : [];
+      }),
     };
   }
 
@@ -299,6 +306,21 @@ export class Controller {
   ): Promise<number> {
     const broker = this.brokers.get(brokerId);
     if (!broker) return ErrorCode.UNKNOWN_TOPIC_OR_PARTITION;
+    let queue = this.brokerQueues.get(brokerId);
+    if (!queue) {
+      queue = new SerialQueue();
+      this.brokerQueues.set(brokerId, queue);
+    }
+    return queue.run(() => this.sendNow(brokerId, broker, apiKey, body, parse));
+  }
+
+  private async sendNow(
+    brokerId: number,
+    broker: BrokerInfo,
+    apiKey: number,
+    body: unknown,
+    parse: (b: Buffer) => { errorCode: number },
+  ): Promise<number> {
     try {
       const res = parse(
         await this.options.transport.send(broker, apiKey, encodeJson(body), this.timings.requestTimeoutMs),
@@ -347,11 +369,94 @@ export class Controller {
     return new Map(ids.map((id, i) => [id, codes[i] as number]));
   }
 
-  /** Full sync after winning the lease: every live broker's partitions, then metadata to everyone. */
+  /** Full sync after winning the lease: elect leaders, every live broker's partitions, then metadata. */
   private async syncAll(): Promise<void> {
     await this.guard('sync');
-    await Promise.all([...this.live].map((id) => this.sendLeaderAndIsr(id, this.partitionsOf(id))));
-    await this.pushMetadata();
+    await this.electLeaders();
+    this.dispatch([...this.live].map((id) => [id, this.partitionsOf(id)]));
+  }
+
+  /** Sends LeaderAndIsr per broker, then UpdateMetadata, without waiting (a frozen broker must not stall us). */
+  private dispatch(targets: Array<[number, PartitionRow[]]>): void {
+    for (const [id, rows] of targets) {
+      if (rows.length > 0) void this.sendLeaderAndIsr(id, rows);
+    }
+    void this.pushMetadata().catch((err: unknown) => this.log.warn({ err }, 'metadata push failed'));
+  }
+
+  /**
+   * Recomputes leaders and ISRs against the live brokers: dead brokers leave every ISR, a partition whose
+   * leader died gets the first live in-sync replica (preferred order), and an offline partition comes back
+   * once one of its last in-sync replicas returns. Writes all changes under the epoch fence.
+   */
+  private async electLeaders(): Promise<PartitionRow[]> {
+    const changed: Array<{ row: PartitionRow; expected: number }> = [];
+    for (const row of this.partitions.values()) {
+      const next = this.electFor(row);
+      if (next) changed.push({ row: next, expected: row.partitionEpoch });
+    }
+    if (changed.length === 0) return [];
+    try {
+      await this.options.store.withControllerEpoch(this.epoch, async (client) => {
+        for (const c of changed) {
+          if (!(await this.options.store.updatePartition(client, c.row, c.expected))) {
+            throw new Error(
+              `Partition epoch of ${c.row.topic}-${c.row.partition} moved underneath the controller`,
+            );
+          }
+        }
+      });
+    } catch (err) {
+      if (err instanceof StaleControllerEpochError) {
+        this.log.warn(
+          { ownEpoch: err.ownEpoch, currentEpoch: err.currentEpoch },
+          'PostgreSQL rejected a write from a stale controller epoch',
+        );
+        this.resign(err.message);
+        throw new NotControllerError();
+      }
+      throw err;
+    }
+    for (const c of changed) {
+      this.partitions.set(partitionKey(c.row.topic, c.row.partition), c.row);
+      this.log.info(
+        {
+          topic: c.row.topic,
+          partition: c.row.partition,
+          leader: c.row.leader,
+          leaderEpoch: c.row.leaderEpoch,
+          isr: c.row.isr,
+        },
+        c.row.leader < 0
+          ? 'partition offline: no live in-sync replica'
+          : 'partition leadership or ISR changed',
+      );
+    }
+    return changed.map((c) => c.row);
+  }
+
+  private electFor(row: PartitionRow): PartitionRow | undefined {
+    const liveIsr = row.isr.filter((id) => this.live.has(id));
+    const leaderAlive = row.leader >= 0 && this.live.has(row.leader);
+    if (leaderAlive) {
+      if (liveIsr.length === row.isr.length) return undefined;
+      return { ...row, isr: liveIsr, partitionEpoch: row.partitionEpoch + 1 };
+    }
+    const next = (leader: number, isr: number[]): PartitionRow => ({
+      ...row,
+      leader,
+      leaderEpoch: row.leaderEpoch + 1,
+      isr,
+      partitionEpoch: row.partitionEpoch + 1,
+    });
+    const candidate = row.replicas.find((id) => liveIsr.includes(id));
+    if (candidate !== undefined) return next(candidate, liveIsr);
+    const unclean = this.topics.get(row.topic)?.config['unclean.leader.election.enable'] === true;
+    const anyLive = row.replicas.find((id) => this.live.has(id));
+    if (unclean && anyLive !== undefined) return next(anyLive, [anyLive]);
+    // Offline. Keep the last ISR so one of those replicas can lead again when it returns.
+    if (row.leader < 0) return undefined;
+    return next(-1, row.isr);
   }
 
   private async checkLiveness(): Promise<void> {
@@ -371,8 +476,104 @@ export class Controller {
     this.live = nowLive;
     if (joined.length > 0 || left.length > 0)
       this.log.info({ joined, left, live: [...nowLive] }, 'broker liveness changed');
-    await Promise.all([...joined, ...resync].map((id) => this.sendLeaderAndIsr(id, this.partitionsOf(id))));
-    await this.pushMetadata();
+    const changed = await this.electLeaders();
+    const targets = new Map<number, Map<string, PartitionRow>>();
+    const add = (id: number, row: PartitionRow): void => {
+      if (!this.live.has(id)) return;
+      const m = targets.get(id) ?? new Map<string, PartitionRow>();
+      m.set(partitionKey(row.topic, row.partition), row);
+      targets.set(id, m);
+    };
+    for (const id of [...joined, ...resync]) for (const row of this.partitionsOf(id)) add(id, row);
+    for (const row of changed) for (const id of row.replicas) add(id, row);
+    this.dispatch([...targets].map(([id, m]) => [id, [...m.values()]]));
+  }
+
+  /**
+   * AlterPartition: a leader proposes a new ISR. It is written only if the proposer still leads at the same
+   * leader epoch and its partition epoch is current, so proposals built on stale state are rejected.
+   */
+  alterPartition(req: {
+    brokerId: number;
+    topic: string;
+    partition: number;
+    leaderEpoch: number;
+    partitionEpoch: number;
+    newIsr: number[];
+  }): Promise<AlterPartitionResponse> {
+    return this.queue.run(async () => {
+      const reply = (
+        errorCode: number,
+        row?: PartitionRow,
+        errorMessage: string | null = null,
+      ): AlterPartitionResponse => ({
+        errorCode,
+        errorMessage,
+        leader: row?.leader ?? -1,
+        leaderEpoch: row?.leaderEpoch ?? -1,
+        isr: row?.isr ?? [],
+        partitionEpoch: row?.partitionEpoch ?? -1,
+      });
+      try {
+        await this.guard('alterPartition');
+      } catch {
+        return reply(ErrorCode.NOT_CONTROLLER);
+      }
+      const row = this.partitions.get(partitionKey(req.topic, req.partition));
+      if (!row) return reply(ErrorCode.UNKNOWN_TOPIC_OR_PARTITION);
+      if (row.leader !== req.brokerId || row.leaderEpoch !== req.leaderEpoch) {
+        return reply(ErrorCode.FENCED_LEADER_EPOCH, row);
+      }
+      if (row.partitionEpoch !== req.partitionEpoch) {
+        return reply(
+          ErrorCode.INVALID_REQUEST,
+          row,
+          `stale partition epoch ${req.partitionEpoch}; current is ${row.partitionEpoch}`,
+        );
+      }
+      const isr = req.newIsr;
+      const added = isr.filter((id) => !row.isr.includes(id));
+      const invalid =
+        isr.length === 0 ||
+        !isr.includes(row.leader) ||
+        new Set(isr).size !== isr.length ||
+        isr.some((id) => !row.replicas.includes(id)) ||
+        added.some((id) => !this.live.has(id));
+      if (invalid) return reply(ErrorCode.INVALID_REQUEST, row, `invalid ISR ${isr.join(',')}`);
+      const next: PartitionRow = { ...row, isr: [...isr], partitionEpoch: row.partitionEpoch + 1 };
+      try {
+        await this.options.store.withControllerEpoch(this.epoch, async (client) => {
+          if (!(await this.options.store.updatePartition(client, next, row.partitionEpoch))) {
+            throw new Error(
+              `Partition epoch of ${row.topic}-${row.partition} moved underneath the controller`,
+            );
+          }
+        });
+      } catch (err) {
+        if (err instanceof StaleControllerEpochError) {
+          this.log.warn(
+            { ownEpoch: err.ownEpoch, currentEpoch: err.currentEpoch },
+            'PostgreSQL rejected a write from a stale controller epoch',
+          );
+          this.resign(err.message);
+          return reply(ErrorCode.NOT_CONTROLLER);
+        }
+        throw err;
+      }
+      this.partitions.set(partitionKey(row.topic, row.partition), next);
+      this.log.info(
+        {
+          topic: row.topic,
+          partition: row.partition,
+          from: row.isr,
+          to: next.isr,
+          partitionEpoch: next.partitionEpoch,
+        },
+        added.length > 0 ? 'ISR expanded' : 'ISR shrank',
+      );
+      void this.pushMetadata().catch((err: unknown) => this.log.warn({ err }, 'metadata push failed'));
+      return reply(ErrorCode.NONE, next);
+    });
   }
 
   /** CreateTopics: validate, assign replicas, write PostgreSQL under the epoch fence, then tell brokers. */

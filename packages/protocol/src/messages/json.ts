@@ -164,6 +164,8 @@ export const leaderAndIsrRequestSchema = z.object({
   partitions: z.array(leaderAndIsrPartitionSchema),
   /** Replicas to stop and delete (their topic was deleted or they moved away). */
   deletePartitions: z.array(z.object({ topic: z.string(), partition: int })).default([]),
+  /** Addresses of the leaders named above, so followers can start fetching at once. */
+  liveLeaders: z.array(brokerInfoSchema).default([]),
 });
 export type LeaderAndIsrRequest = z.input<typeof leaderAndIsrRequestSchema>;
 
@@ -194,3 +196,62 @@ export type UpdateMetadataRequest = z.input<typeof updateMetadataRequestSchema>;
 
 export const updateMetadataResponseSchema = z.object({ errorCode });
 export type UpdateMetadataResponse = z.output<typeof updateMetadataResponseSchema>;
+
+// AlterPartition (14) --------------------------------------------------------------------------------
+// The leader proposes an ISR change; the controller writes it only if the leader epoch and partition epoch
+// still match, so proposals built on stale state are rejected.
+
+export const alterPartitionRequestSchema = z.object({
+  brokerId: int,
+  topic: z.string(),
+  partition: int,
+  leaderEpoch: int,
+  partitionEpoch: int,
+  newIsr: z.array(int),
+});
+export type AlterPartitionRequest = z.input<typeof alterPartitionRequestSchema>;
+
+export const alterPartitionResponseSchema = z.object({
+  errorCode,
+  errorMessage: z.string().nullable().default(null),
+  /** The partition's state after the request (current state when it was rejected). */
+  leader: int.default(-1),
+  leaderEpoch: int.default(-1),
+  isr: z.array(int).default([]),
+  partitionEpoch: int.default(-1),
+});
+export type AlterPartitionResponse = z.output<typeof alterPartitionResponseSchema>;
+
+// OffsetsForLeaderEpoch (15) -------------------------------------------------------------------------
+// A follower asks where its latest leader epoch ends on the leader, and truncates there.
+
+export const offsetsForLeaderEpochRequestSchema = z.object({
+  replicaId: int,
+  topics: z.array(
+    z.object({
+      topic: z.string(),
+      partitions: z.array(z.object({ partition: int, currentLeaderEpoch: int, leaderEpoch: int })),
+    }),
+  ),
+});
+export type OffsetsForLeaderEpochRequest = z.input<typeof offsetsForLeaderEpochRequestSchema>;
+
+export const offsetsForLeaderEpochResponseSchema = z.object({
+  errorCode,
+  topics: z.array(
+    z.object({
+      topic: z.string(),
+      partitions: z.array(
+        z.object({
+          partition: int,
+          errorCode,
+          /** The largest epoch at or below the requested one, or −1. */
+          leaderEpoch: int,
+          /** Where that epoch ends on the leader, or −1. */
+          endOffset: int,
+        }),
+      ),
+    }),
+  ),
+});
+export type OffsetsForLeaderEpochResponse = z.output<typeof offsetsForLeaderEpochResponseSchema>;

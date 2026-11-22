@@ -279,6 +279,25 @@ export class PartitionLog {
   }
 
   /**
+   * Drops the whole log and starts empty at `offset`. A follower uses this when it has fallen behind the
+   * leader's log start offset, so nothing it holds can be continued.
+   */
+  truncateFullyAndStartAt(offset: number): Promise<void> {
+    return this.queue.run(async () => {
+      this.ensureOpen();
+      const doomed = this.segments;
+      const fresh = await Segment.create(this.dir, offset, this.config.indexIntervalBytes, this.clock());
+      this.segments = [fresh];
+      for (const s of doomed) {
+        if (s.baseOffset === offset) await s.close();
+        else await s.delete();
+      }
+      await this.epochs.truncateFromEnd(0);
+      this.logger?.info({ dir: this.dir, offset }, 'truncated the whole log');
+    });
+  }
+
+  /**
    * Deletes closed segments whose newest timestamp is older than retention.ms, then the oldest ones while
    * the partition is over retention.bytes. Never touches the active segment. Returns how many it deleted.
    */

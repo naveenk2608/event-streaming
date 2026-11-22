@@ -3,17 +3,31 @@
 ## Resume here
 
 - **Current phase:** Phase 4: Replication and failover, in progress. Phases 0-3 are done and tagged `phase-0`..`phase-3`.
-- **Done so far (Phase 4):** nothing committed yet.
+- **Done so far (Phase 4):** the replication core.
+  - Protocol: AlterPartition (14) and OffsetsForLeaderEpoch (15) schemas; LeaderAndIsr now carries `liveLeaders`.
+  - `Partition` (leader side):
+    - Follower LEO comes from fetch offsets, with Kafka-style lastCaughtUp (caught up to the leader LEO now, or to the LEO at the follower's previous fetch).
+    - HW = min LEO over the ISR (held while a member is unheard).
+    - `maybeShrinkIsr` (replica.lag.time.max.ms) and `maybeExpandIsr` (LEO >= HW and >= the leader epoch start); one AlterPartition in flight at a time.
+    - `effectiveMinInsyncReplicas` (ADR 0004).
+  - `ReplicaManager`: `acks=all` fails fast with NOT_ENOUGH_REPLICAS when the ISR is too small; otherwise `DelayedProduce` waits in `producePurgatory` until HW covers the batch (REQUEST_TIMED_OUT on timeout, NOT_LEADER_OR_FOLLOWER if leadership moves). Also follower-fetch recording, `offsetsForLeaderEpoch`, and the ISR check timer.
+  - `ReplicaFetcher`/`ReplicaFetcherManager`: one fetcher per leader; truncate first (leader-epoch via OffsetsForLeaderEpoch, or `highWatermark` mode), then fetch with replicaId + LEO and append as follower. OFFSET_OUT_OF_RANGE either truncates or restarts at the leader's log start. `pause()`/`resume()` are test hooks.
+  - Controller:
+    - `electLeaders()` on activation and liveness changes. Dead brokers leave ISRs; the first live ISR replica in preferred order becomes leader. With no live ISR replica the partition goes offline, keeping its last ISR (or unclean election if enabled). Writes are epoch-fenced.
+    - `alterPartition()` checks the leader epoch and partition epoch.
+    - Sends to brokers are ordered per broker and not awaited by the liveness loop or AlterPartition.
+  - Broker: roles and fetchers from LeaderAndIsr, `proposeIsr` → AlterPartition, routes for AlterPartition/OffsetsForLeaderEpoch, `replication` config (lagTimeMaxMs, fetchMaxWaitMs, fetchMaxBytes, minInsyncReplicas, truncation).
+  - `PartitionLog.truncateFullyAndStartAt`.
+  - Tests in `tests/integration/replication.test.ts`: byte-identical replicas, ISR shrink/grow around a paused follower (Done-when 2), NOT_ENOUGH_REPLICAS with 2 of 3 down (Done-when 3), failover keeps acked records and the old leader rejoins.
 - **Phase 3 recap (for context):**
   - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment and the `Controller`.
   - Brokers run in cluster mode (PG + Redis) and apply LeaderAndIsr/UpdateMetadata only from current controller epochs.
   - `tests/helpers/cluster.ts` is the in-process harness; `tests/chaos/` is the container harness (ADR 0003), run in CI with `gh workflow run CI --ref main`.
-- **Next step:** Phase 4, step 1: protocol schemas for AlterPartition (14) and OffsetsForLeaderEpoch (15), plus `liveLeaders` in LeaderAndIsr. Then:
-  1. Leader-side replica tracking in `Partition` (follower LEO from fetch offsets, Kafka-style lastCaughtUp time, HW = min LEO over the ISR, ISR shrink/expand proposals).
-  2. An `acks=all` produce purgatory with `min.insync.replicas`.
-  3. Controller AlterPartition and failover from the ISR.
-  4. Replica fetchers with leader-epoch truncation (high-watermark truncation kept as a mode, to reproduce the double-failure case).
-  5. Tests: an in-process verifier over 20 seeded leader kills, ISR shrink/expand, NOT_ENOUGH_REPLICAS, then the container versions.
+- **Next step:** Phase 4, step 2:
+  1. The double-failure truncation test (high-watermark mode loses an acked record; leader-epoch mode keeps it).
+  2. The in-process chaos verifier, `tests/integration/verifier.test.ts`: 20 seeded leader kills under an `acks=all` load. It checks no lost acked record, per-key order, and that no record a consumer saw later vanished (Done-when 1).
+  3. Container chaos tests for leader kill and follower `docker pause`.
+  4. Partition unit tests.
 - **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode. The dev laptop has 7.7 GB RAM: building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
 
 ### Known issues

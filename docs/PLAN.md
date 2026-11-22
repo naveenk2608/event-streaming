@@ -360,7 +360,7 @@ A broker that comes back loads its logs, re-registers, and receives LeaderAndIsr
 | --- | --- | --- |
 | replica.lag.time.max.ms | 10000 | How long a follower may go without catching up before it leaves the ISR |
 | replica.fetch.max.wait.ms | 500 | Long-poll wait for follower fetches |
-| min.insync.replicas | 2 | ISR size needed to accept `acks=all` writes |
+| min.insync.replicas | 2 | ISR size needed to accept `acks=all` writes; capped at the replication factor (ADR 0004) |
 | default.replication.factor | 3 | Replicas per partition when CreateTopics omits it |
 | unclean.leader.election.enable | false | Let an out-of-sync replica become leader |
 

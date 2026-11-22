@@ -6,6 +6,7 @@ import {
   type FetchPartitionResponse,
   type FetchRequest,
   type FetchResponse,
+  type OffsetsForLeaderEpochResponse,
   type ProducePartitionResponse,
   type ProduceRequest,
   type ProduceResponse,
@@ -41,12 +42,32 @@ interface FetchRead {
 export class ReplicaManager {
   private readonly partitions = new Map<string, Partition>();
   readonly fetchPurgatory = new Purgatory();
+  /** acks=all produces wait here until the high watermark covers them. */
+  readonly producePurgatory = new Purgatory();
+  private isrTimer: NodeJS.Timeout | undefined;
 
   constructor(
     readonly brokerId: number,
     private readonly metadata: MetadataCache,
     private readonly logger: Logger,
   ) {}
+
+  /** Checks every led partition for lagging followers every half replica.lag.time.max.ms. */
+  startIsrChecks(replicaLagTimeMaxMs: number): void {
+    this.stopIsrChecks();
+    this.isrTimer = setInterval(
+      () => {
+        for (const p of this.partitions.values()) if (p.isLeader) p.maybeShrinkIsr();
+      },
+      Math.max(50, Math.floor(replicaLagTimeMaxMs / 2)),
+    );
+    this.isrTimer.unref();
+  }
+
+  stopIsrChecks(): void {
+    if (this.isrTimer) clearInterval(this.isrTimer);
+    this.isrTimer = undefined;
+  }
 
   add(partition: Partition): void {
     this.partitions.set(partition.key, partition);
@@ -79,8 +100,17 @@ export class ReplicaManager {
   /** Hooks the partitions call when their log end or high watermark moves. */
   readonly hooks = {
     onAppend: (p: Partition) => this.fetchPurgatory.checkAndComplete(fetchKey.logEnd(p.topic, p.partition)),
-    onHighWatermark: (p: Partition) =>
-      this.fetchPurgatory.checkAndComplete(fetchKey.highWatermark(p.topic, p.partition)),
+    onHighWatermark: (p: Partition) => {
+      const key = fetchKey.highWatermark(p.topic, p.partition);
+      this.fetchPurgatory.checkAndComplete(key);
+      this.producePurgatory.checkAndComplete(key);
+    },
+    onLeadershipChange: (p: Partition) => {
+      const hw = fetchKey.highWatermark(p.topic, p.partition);
+      this.producePurgatory.checkAndComplete(hw);
+      this.fetchPurgatory.checkAndComplete(hw);
+      this.fetchPurgatory.checkAndComplete(fetchKey.logEnd(p.topic, p.partition));
+    },
   };
 
   /**
@@ -104,6 +134,13 @@ export class ReplicaManager {
         const error = this.leaderError(t.topic, pd.partition);
         if (error !== ErrorCode.NONE) return Promise.resolve(fail(error));
         const partition = this.get(t.topic, pd.partition) as Partition;
+        if (req.acks === -1 && !partition.hasEnoughInsyncReplicas()) {
+          const isr = partition.currentState.isr.join(',');
+          const min = partition.effectiveMinInsyncReplicas;
+          return Promise.resolve(
+            fail(ErrorCode.NOT_ENOUGH_REPLICAS, 'ISR ' + isr + ' is smaller than min.insync.replicas ' + min),
+          );
+        }
         let append;
         try {
           append = partition.appendAsLeader(pd.records);
@@ -131,7 +168,77 @@ export class ReplicaManager {
     const topics = await Promise.all(
       pending.map(async (t) => ({ topic: t.topic, partitions: await Promise.all(t.partitions) })),
     );
-    return { errorCode: ErrorCode.NONE, topics };
+    const response: ProduceResponse = { errorCode: ErrorCode.NONE, topics };
+    if (req.acks !== -1) return response;
+    // acks=all: answer once the high watermark covers every appended batch, or at timeoutMs.
+    const required = new Map<ProducePartitionResponse, RequiredOffset>();
+    const keys: string[] = [];
+    for (const t of topics) {
+      for (const result of t.partitions) {
+        if (result.errorCode !== ErrorCode.NONE) continue;
+        const partition = this.get(t.topic, result.partition) as Partition;
+        const count = this.recordCount(req, t.topic, result.partition);
+        required.set(result, {
+          partition,
+          leaderEpoch: partition.leaderEpoch,
+          offset: result.baseOffset + count,
+        });
+        keys.push(fetchKey.highWatermark(t.topic, result.partition));
+      }
+    }
+    if (required.size === 0) return response;
+    await new Promise<void>((resolve, reject) => {
+      const op = new DelayedProduce(required, resolve);
+      this.producePurgatory.tryCompleteElseWatch(op, keys, req.timeoutMs).catch(reject);
+    });
+    return response;
+  }
+
+  private recordCount(req: ProduceRequest, topic: string, partition: number): number {
+    const records = req.topics
+      .find((t) => t.topic === topic)
+      ?.partitions.find((p) => p.partition === partition)?.records;
+    return records ? records.readInt32BE(56) : 1;
+  }
+
+  /** OffsetsForLeaderEpoch: where each requested epoch ends in this leader's log. */
+  offsetsForLeaderEpoch(req: {
+    topics: {
+      topic: string;
+      partitions: { partition: number; currentLeaderEpoch: number; leaderEpoch: number }[];
+    }[];
+  }): OffsetsForLeaderEpochResponse {
+    return {
+      errorCode: ErrorCode.NONE,
+      topics: req.topics.map((t) => ({
+        topic: t.topic,
+        partitions: t.partitions.map((p) => {
+          const fail = (errorCode: ErrorCode) => ({
+            partition: p.partition,
+            errorCode,
+            leaderEpoch: -1,
+            endOffset: -1,
+          });
+          const error = this.leaderError(t.topic, p.partition);
+          if (error !== ErrorCode.NONE) return fail(error);
+          const partition = this.get(t.topic, p.partition) as Partition;
+          if (p.currentLeaderEpoch >= 0 && p.currentLeaderEpoch !== partition.leaderEpoch) {
+            return fail(
+              p.currentLeaderEpoch < partition.leaderEpoch
+                ? ErrorCode.FENCED_LEADER_EPOCH
+                : ErrorCode.NOT_LEADER_OR_FOLLOWER,
+            );
+          }
+          const end = partition.log.epochs.endOffsetFor(p.leaderEpoch, partition.logEndOffset);
+          return {
+            partition: p.partition,
+            errorCode: ErrorCode.NONE,
+            leaderEpoch: end.epoch,
+            endOffset: end.endOffset,
+          };
+        }),
+      })),
+    };
   }
 
   private async readForFetch(req: FetchRequest): Promise<FetchRead> {
@@ -161,6 +268,7 @@ export class ReplicaManager {
           );
           continue;
         }
+        if (isFollower) partition.recordFollowerFetch(req.replicaId, pr.fetchOffset);
         const base = {
           partition: pr.partition,
           highWatermark: partition.highWatermark,
@@ -249,5 +357,48 @@ class DelayedFetch extends DelayedOperation {
 
   protected override onError(err: unknown): void {
     this.reject(err);
+  }
+}
+
+interface RequiredOffset {
+  partition: Partition;
+  leaderEpoch: number;
+  /** The high watermark must reach this (the offset after the batch). */
+  offset: number;
+}
+
+/** An acks=all produce waiting for the high watermark to pass each appended batch. */
+class DelayedProduce extends DelayedOperation {
+  constructor(
+    private readonly required: Map<ProducePartitionResponse, RequiredOffset>,
+    private readonly resolve: () => void,
+  ) {
+    super();
+  }
+
+  private lostLeadership(r: RequiredOffset): boolean {
+    return !r.partition.isLeader || r.partition.leaderEpoch !== r.leaderEpoch;
+  }
+
+  protected canComplete(): boolean {
+    for (const r of this.required.values()) {
+      if (!this.lostLeadership(r) && r.partition.highWatermark < r.offset) return false;
+    }
+    return true;
+  }
+
+  protected onComplete(): void {
+    for (const [result, r] of this.required) {
+      if (this.lostLeadership(r)) {
+        result.errorCode = ErrorCode.NOT_LEADER_OR_FOLLOWER;
+        result.errorMessage = 'leadership moved before the batch reached every in-sync replica';
+        result.baseOffset = -1;
+      } else if (r.partition.highWatermark < r.offset) {
+        result.errorCode = ErrorCode.REQUEST_TIMED_OUT;
+        result.errorMessage = 'the batch did not reach every in-sync replica within timeoutMs';
+        result.baseOffset = -1;
+      }
+    }
+    this.resolve();
   }
 }
