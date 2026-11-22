@@ -2,17 +2,9 @@
 
 ## Resume here
 
-- **Current phase:** Phase 0: Foundations. All code is in; waiting on the first CI run before ticking it and tagging `phase-0`.
-- **Done so far:**
-  - npm-workspaces monorepo with every package from the layout, plus `packages/common` (ADR 0001).
-  - Strict ESM TypeScript. `tsconfig.base.json` holds the shared options. The root `tsconfig.json` typechecks from source through the `source` export condition, and `tsconfig.build.json` builds with project references.
-  - ESLint flat config and Prettier. `CLAUDE.md` and `docs/PLAN.md` are excluded from Prettier.
-  - Vitest configs: `vitest.config.ts` runs unit tests (`packages/*/test/*.test.ts`). `vitest.integration.config.ts` runs `*.int.test.ts` and `tests/integration`. `vitest.chaos.config.ts` runs `tests/chaos`.
-  - `packages/common` has `createLogger` (pino), `loadConfig` (zod; env `TRIB_*`, with `__` for nesting), `waitFor` and `delay`.
-  - Docker Compose (`docker/docker-compose.yml`) with PostgreSQL 17 and Redis 7.
-  - `packages/controller` has the migration runner (`runMigrations`, `npm run migrate`), with migrations in `packages/controller/migrations/`. `tests/helpers/pg.ts` creates throwaway databases.
-  - The CI workflow (`.github/workflows/ci.yml`) has jobs check, integration, compose and chaos (ADR 0002).
-- **Next step:** Confirm CI is green, tick Phase 0, tag `phase-0`. Then Phase 1, step 1: varint (zig-zag) and CRC-32 helpers in `packages/protocol`, with round-trip and fast-check tests.
+- **Current phase:** Phase 1: Storage engine, in progress. Phase 0 is done and tagged `phase-0`.
+- **Done so far (Phase 1):** none committed yet.
+- **Next step:** Phase 1, step 1: zig-zag varints, `BufferWriter`/`BufferReader` and CRC-32 in `packages/protocol`. Then the record batch codec (60-byte header, records, gzip), then segments, the sparse index, segment roll, reads, retention, recovery and flush policy in `packages/storage`.
 - **Environment:** Windows 11 dev machine, Node 22.16, npm 10.9, Docker 29.8 with Docker Desktop running. Remote is `origin` = github.com/naveenk2608/event-streaming, branch `main`. Run npm and npx from PowerShell: from Git Bash, package scripts that call `node` through `cmd.exe` fail (`'node' is not recognized`). In Git Bash, call tools directly instead, e.g. `node node_modules/prettier/bin/prettier.cjs`.
 
 ### Known issues
@@ -22,11 +14,11 @@
 
 ## Phases
 
-- [ ] **Phase 0: Foundations**
-  - [ ] `npm test` passes locally
-  - [ ] `npm test` passes in CI
-  - [ ] `docker compose up` starts PostgreSQL and Redis
-  - [ ] The migration runner creates the schema from scratch
+- [x] **Phase 0: Foundations**
+  - [x] `npm test` passes locally
+  - [x] `npm test` passes in CI (run 45074140211: check, integration and compose jobs green)
+  - [x] `docker compose up` starts PostgreSQL and Redis
+  - [x] The migration runner creates the schema from scratch
 - [ ] **Phase 1: Storage engine**
   - [ ] A test appends 1,000,000 records across many segments, reopens the log, and reads back identical bytes
   - [ ] Chopping random bytes off the tail makes recovery truncate to the last valid batch
