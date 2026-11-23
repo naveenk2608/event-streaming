@@ -355,3 +355,19 @@ export const offsetFetchResponseSchema = z.object({
     .default([]),
 });
 export type OffsetFetchResponse = z.output<typeof offsetFetchResponseSchema>;
+
+// InitProducerId (16): the controller hands out producer ids from PostgreSQL's producer_id_seq.
+
+export const initProducerIdRequestSchema = z.object({
+  /** Reserved for transactions (a stretch goal); null for now. */
+  transactionalId: z.string().nullable().default(null),
+});
+export type InitProducerIdRequest = z.input<typeof initProducerIdRequestSchema>;
+
+export const initProducerIdResponseSchema = z.object({
+  errorCode,
+  /** An int64 in PostgreSQL; JSON numbers hold it exactly up to 2^53. */
+  producerId: int.min(-1).default(-1),
+  producerEpoch: int.min(-1).default(-1),
+});
+export type InitProducerIdResponse = z.output<typeof initProducerIdResponseSchema>;

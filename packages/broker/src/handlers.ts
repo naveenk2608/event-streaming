@@ -13,6 +13,7 @@ import {
   alterPartitionRequestSchema,
   findCoordinatorRequestSchema,
   heartbeatRequestSchema,
+  initProducerIdRequestSchema,
   joinGroupRequestSchema,
   leaveGroupRequestSchema,
   offsetCommitRequestSchema,
@@ -27,6 +28,7 @@ import {
   type AlterPartitionResponse,
   type FindCoordinatorResponse,
   type HeartbeatResponse,
+  type InitProducerIdResponse,
   type JoinGroupResponse,
   type LeaveGroupResponse,
   type OffsetCommitResponse,
@@ -60,6 +62,9 @@ export interface BrokerRuntime {
   offsetsForLeaderEpoch(
     request: ReturnType<typeof offsetsForLeaderEpochRequestSchema.parse>,
   ): OffsetsForLeaderEpochResponse;
+  initProducerId(
+    request: ReturnType<typeof initProducerIdRequestSchema.parse>,
+  ): Promise<InitProducerIdResponse>;
   findCoordinator(request: ReturnType<typeof findCoordinatorRequestSchema.parse>): FindCoordinatorResponse;
   joinGroup(request: ReturnType<typeof joinGroupRequestSchema.parse>): Promise<JoinGroupResponse>;
   heartbeat(request: ReturnType<typeof heartbeatRequestSchema.parse>): HeartbeatResponse;
@@ -84,6 +89,8 @@ export function errorResponseBody(apiKey: number, errorCode: ErrorCode): FrameBo
       return encodeJson({ errorCode, partitions: [] });
     case ApiKey.UpdateMetadata:
       return encodeJson({ errorCode });
+    case ApiKey.InitProducerId:
+      return encodeJson({ errorCode, producerId: -1, producerEpoch: -1 });
     case ApiKey.FindCoordinator:
       return encodeJson({ errorCode, coordinator: null });
     case ApiKey.JoinGroup:
@@ -197,6 +204,12 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
           const req = decodeJson(leaderAndIsrRequestSchema, request.body, 'LeaderAndIsr request');
           return encodeJson(await rt.leaderAndIsr(req));
         }
+        case ApiKey.InitProducerId:
+          return encodeJson(
+            await rt.initProducerId(
+              decodeJson(initProducerIdRequestSchema, request.body, 'InitProducerId request'),
+            ),
+          );
         case ApiKey.FindCoordinator:
           return encodeJson(
             rt.findCoordinator(

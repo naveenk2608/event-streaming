@@ -241,6 +241,12 @@ export class MetadataStore {
     );
   }
 
+  /** The next idempotent-producer id. Sequences never repeat, so no epoch fence is needed. */
+  async nextProducerId(): Promise<number> {
+    const res = await this.pool.query<{ id: string }>("SELECT nextval('producer_id_seq') AS id");
+    return Number(res.rows[0]?.id);
+  }
+
   /** Every group that has committed an offset. */
   async listGroups(): Promise<string[]> {
     const res = await this.pool.query<{ group_id: string }>(

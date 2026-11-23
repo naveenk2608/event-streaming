@@ -253,6 +253,29 @@ export class Segment {
     return this.maxTimestampValue;
   }
 
+  /**
+   * Every batch header in the segment, in order. The file is read in chunks of `chunkBytes` and a batch's
+   * records are skipped, so a large segment neither fills memory nor holds the event loop.
+   */
+  async *headers(chunkBytes = 1024 * 1024): AsyncGenerator<RecordBatchHeader> {
+    let position = 0;
+    while (position + BATCH_HEADER_SIZE <= this.size) {
+      const chunk = await this.readRange(
+        position,
+        Math.min(Math.max(chunkBytes, BATCH_HEADER_SIZE), this.size - position),
+      );
+      let p = 0;
+      while (p + BATCH_HEADER_SIZE <= chunk.length) {
+        const size = batchSizeAt(chunk, p) as number;
+        if (size < BATCH_HEADER_SIZE) return; // never written by append; stop rather than loop
+        yield readBatchHeader(chunk, p);
+        p += size; // may land past this chunk: the next read starts at the following batch
+      }
+      if (p === 0) return; // fewer than a header's bytes left
+      position += p;
+    }
+  }
+
   private async readRange(position: number, length: number): Promise<Buffer> {
     const buf = Buffer.allocUnsafe(length);
     let read = 0;

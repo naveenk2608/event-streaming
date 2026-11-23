@@ -23,4 +23,10 @@ export {
   type ReadResult,
   type SegmentInfo,
 } from './partition-log.js';
+export {
+  OutOfOrderSequenceError,
+  ProducerStateManager,
+  type ProducerBatch,
+  type ProducerEntry,
+} from './producer-state.js';
 export { parseSegmentFileName, Segment, segmentFileStem, type RecoveryReport } from './segment.js';

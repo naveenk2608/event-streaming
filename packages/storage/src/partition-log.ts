@@ -5,6 +5,7 @@ import { nextOffsetAfter, stampBatch, validateBatch, type RecordBatchHeader } fr
 import { resolveLogConfig, type LogConfig } from './config.js';
 import { LogClosedError, NonContiguousAppendError, OffsetOutOfRangeError } from './errors.js';
 import { LEADER_EPOCH_CHECKPOINT_FILE, LeaderEpochCache } from './leader-epoch-cache.js';
+import { ProducerStateManager } from './producer-state.js';
 import { parseSegmentFileName, Segment, type RecoveryReport } from './segment.js';
 
 export interface PartitionLogOptions {
@@ -24,6 +25,11 @@ export interface AppendResult {
   logEndOffset: number;
   maxTimestamp: number;
   recordCount: number;
+  /**
+   * True when an idempotent producer resent a batch already in the log: nothing was written, and the
+   * offsets are those of the original batch.
+   */
+  duplicate?: boolean;
 }
 
 export interface ReadOptions {
@@ -54,6 +60,8 @@ export class PartitionLog {
   private readonly queue = new SerialQueue();
   private flushTimer: NodeJS.Timeout | undefined;
   private closed = false;
+  /** Idempotent-producer sequences, rebuilt from batch headers on open and after truncation. */
+  readonly producers = new ProducerStateManager();
 
   private constructor(
     readonly dir: string,
@@ -101,6 +109,7 @@ export class PartitionLog {
     const log = new PartitionLog(dir, config, segments, epochs, clock, options.logger);
     await epochs.truncateFromEnd(log.logEndOffset);
     await epochs.truncateFromStart(log.logStartOffset);
+    await log.rebuildProducerState();
     if (recovery && recovery.truncatedBytes > 0) {
       options.logger?.warn(
         { dir, ...recovery, logEndOffset: log.logEndOffset },
@@ -163,14 +172,35 @@ export class PartitionLog {
     if (this.closed) throw new LogClosedError(`Partition log ${this.dir}`);
   }
 
+  /** Replays every batch header into the producer state (only producer fields are read). */
+  private async rebuildProducerState(): Promise<void> {
+    this.producers.clear();
+    for (const segment of this.segments) {
+      for await (const header of segment.headers()) this.producers.update(header);
+    }
+  }
+
   /**
-   * Leader append: checks the CRC, stamps baseOffset with the LEO and leaderEpoch with the leader's
-   * epoch, writes the batch and advances the LEO. The batch buffer is stamped in place.
+   * Leader append: checks the CRC and, for an idempotent producer, the sequence; stamps baseOffset with
+   * the LEO and leaderEpoch with the leader's epoch, writes the batch and advances the LEO. The batch
+   * buffer is stamped in place. A resent batch already in the log is not written again: the result carries
+   * the original offsets and `duplicate: true`. A sequence gap rejects with OutOfOrderSequenceError.
    */
   appendAsLeader(batch: Buffer, leaderEpoch: number): Promise<AppendResult> {
     const header = validateBatch(batch);
     return this.queue.run(async () => {
       this.ensureOpen();
+      const original = this.producers.check(header);
+      if (original) {
+        return {
+          baseOffset: original.baseOffset,
+          lastOffset: original.lastOffset,
+          logEndOffset: this.logEndOffset,
+          maxTimestamp: header.maxTimestamp,
+          recordCount: header.recordCount,
+          duplicate: true,
+        };
+      }
       const baseOffset = this.logEndOffset;
       stampBatch(batch, baseOffset, leaderEpoch);
       return this.write(batch, { ...header, baseOffset, leaderEpoch });
@@ -192,6 +222,7 @@ export class PartitionLog {
   private async write(batch: Buffer, header: RecordBatchHeader): Promise<AppendResult> {
     await this.maybeRoll(batch.length);
     await this.active.append(batch, header);
+    this.producers.update(header);
     await this.epochs.assign(header.leaderEpoch, header.baseOffset);
     if (this.config.flushMs === 0) await this.active.flush();
     return {
@@ -274,6 +305,8 @@ export class PartitionLog {
         await this.active.truncateTo(offset);
       }
       await this.epochs.truncateFromEnd(this.logEndOffset);
+      // The removed batches may have been some producers' newest; replay what is left.
+      await this.rebuildProducerState();
       this.logger?.info({ dir: this.dir, offset, logEndOffset: this.logEndOffset }, 'truncated log');
     });
   }
@@ -293,6 +326,7 @@ export class PartitionLog {
         else await s.delete();
       }
       await this.epochs.truncateFromEnd(0);
+      this.producers.clear();
       this.logger?.info({ dir: this.dir, offset }, 'truncated the whole log');
     });
   }

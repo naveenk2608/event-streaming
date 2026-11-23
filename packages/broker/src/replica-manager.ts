@@ -11,7 +11,7 @@ import {
   type ProduceRequest,
   type ProduceResponse,
 } from '@tributary/protocol';
-import { OffsetOutOfRangeError } from '@tributary/storage';
+import { OffsetOutOfRangeError, OutOfOrderSequenceError } from '@tributary/storage';
 import type { MetadataCache } from './metadata/metadata-cache.js';
 import type { Partition } from './partition.js';
 import { DelayedOperation, Purgatory } from './purgatory.js';
@@ -159,6 +159,13 @@ export class ReplicaManager {
             errorMessage: null,
           }),
           (err: unknown) => {
+            if (err instanceof OutOfOrderSequenceError) {
+              this.logger.warn(
+                { topic: t.topic, partition: pd.partition, err: err.message },
+                'out of order sequence',
+              );
+              return fail(ErrorCode.OUT_OF_ORDER_SEQUENCE, err.message);
+            }
             this.logger.error({ err, topic: t.topic, partition: pd.partition }, 'append failed');
             return fail(ErrorCode.INVALID_REQUEST, (err as Error).message);
           },

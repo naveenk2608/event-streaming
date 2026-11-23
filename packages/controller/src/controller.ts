@@ -11,6 +11,7 @@ import {
   type AlterPartitionResponse,
   type BrokerInfo,
   type CreateTopicsResponse,
+  type InitProducerIdResponse,
   type LeaderAndIsrRequest,
   type TopicResult,
   type UpdateMetadataRequest,
@@ -609,6 +610,14 @@ export class Controller {
       void this.pushMetadata().catch((err: unknown) => this.log.warn({ err }, 'metadata push failed'));
       return reply(ErrorCode.NONE, next);
     });
+  }
+
+  /** InitProducerId: a fresh producer id at epoch 0 for an idempotent producer. */
+  async initProducerId(): Promise<InitProducerIdResponse> {
+    if (!this.isActive) return { errorCode: ErrorCode.NOT_CONTROLLER, producerId: -1, producerEpoch: -1 };
+    const producerId = await this.options.store.nextProducerId();
+    this.log.debug({ producerId }, 'assigned producer id');
+    return { errorCode: ErrorCode.NONE, producerId, producerEpoch: 0 };
   }
 
   /** CreateTopics: validate, assign replicas, write PostgreSQL under the epoch fence, then tell brokers. */

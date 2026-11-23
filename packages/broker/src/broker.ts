@@ -370,6 +370,10 @@ export class Broker {
               partitionEpoch: -1,
             }),
       offsetsForLeaderEpoch: (req) => this.replicas.offsetsForLeaderEpoch(req),
+      initProducerId: () =>
+        this.controller.isActive
+          ? this.controller.initProducerId()
+          : Promise.resolve({ errorCode: ErrorCode.NOT_CONTROLLER, producerId: -1, producerEpoch: -1 }),
       // The active controller coordinates every group; any broker can say which one that is.
       findCoordinator: () => {
         const coordinator = this.metadata.brokers().find((b) => b.brokerId === this.metadata.controllerId);
