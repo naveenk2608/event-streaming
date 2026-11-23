@@ -255,3 +255,103 @@ export const offsetsForLeaderEpochResponseSchema = z.object({
   ),
 });
 export type OffsetsForLeaderEpochResponse = z.output<typeof offsetsForLeaderEpochResponseSchema>;
+
+// Consumer groups (6-11). The active controller coordinates every group; generations fence zombie members.
+
+export const findCoordinatorRequestSchema = z.object({ groupId: z.string().min(1) });
+export type FindCoordinatorRequest = z.input<typeof findCoordinatorRequestSchema>;
+
+export const findCoordinatorResponseSchema = z.object({
+  errorCode,
+  coordinator: brokerInfoSchema.nullable().default(null),
+});
+export type FindCoordinatorResponse = z.output<typeof findCoordinatorResponseSchema>;
+
+export const groupAssignmentSchema = z.array(z.object({ topic: z.string(), partitions: z.array(int) }));
+export type GroupAssignment = z.output<typeof groupAssignmentSchema>;
+
+export const joinGroupRequestSchema = z.object({
+  groupId: z.string().min(1),
+  /** Empty for a new member; the coordinator assigns one. */
+  memberId: z.string().default(''),
+  clientId: z.string().default('consumer'),
+  sessionTimeoutMs: int.min(1),
+  rebalanceTimeoutMs: int.min(1),
+  topics: z.array(z.string()).min(1),
+  assignor: z.enum(['range', 'roundrobin']).default('range'),
+});
+export type JoinGroupRequest = z.input<typeof joinGroupRequestSchema>;
+
+export const joinGroupResponseSchema = z.object({
+  errorCode,
+  generation: int.default(-1),
+  memberId: z.string().default(''),
+  members: z.array(z.string()).default([]),
+  assignment: groupAssignmentSchema.default([]),
+});
+export type JoinGroupResponse = z.output<typeof joinGroupResponseSchema>;
+
+export const heartbeatRequestSchema = z.object({
+  groupId: z.string().min(1),
+  memberId: z.string(),
+  generation: int,
+});
+export type HeartbeatRequest = z.input<typeof heartbeatRequestSchema>;
+
+export const heartbeatResponseSchema = z.object({ errorCode });
+export type HeartbeatResponse = z.output<typeof heartbeatResponseSchema>;
+
+export const leaveGroupRequestSchema = z.object({ groupId: z.string().min(1), memberId: z.string() });
+export type LeaveGroupRequest = z.input<typeof leaveGroupRequestSchema>;
+
+export const leaveGroupResponseSchema = z.object({ errorCode });
+export type LeaveGroupResponse = z.output<typeof leaveGroupResponseSchema>;
+
+export const offsetCommitRequestSchema = z.object({
+  groupId: z.string().min(1),
+  /** Empty with generation −1 for a standalone commit to a group with no active members. */
+  memberId: z.string().default(''),
+  generation: int.default(-1),
+  offsets: z.array(
+    z.object({
+      topic: z.string(),
+      partition: int,
+      /** The next offset to read. */
+      offset: int.min(0),
+      metadata: z.string().nullable().default(null),
+    }),
+  ),
+});
+export type OffsetCommitRequest = z.input<typeof offsetCommitRequestSchema>;
+
+export const offsetCommitResponseSchema = z.object({
+  errorCode,
+  results: z.array(z.object({ topic: z.string(), partition: int, errorCode })).default([]),
+});
+export type OffsetCommitResponse = z.output<typeof offsetCommitResponseSchema>;
+
+export const offsetFetchRequestSchema = z.object({
+  groupId: z.string().min(1),
+  /** null for every partition the group has committed. */
+  partitions: z
+    .array(z.object({ topic: z.string(), partition: int }))
+    .nullable()
+    .default(null),
+});
+export type OffsetFetchRequest = z.input<typeof offsetFetchRequestSchema>;
+
+export const offsetFetchResponseSchema = z.object({
+  errorCode,
+  offsets: z
+    .array(
+      z.object({
+        topic: z.string(),
+        partition: int,
+        /** −1 when nothing is committed. */
+        offset: int,
+        metadata: z.string().nullable(),
+      }),
+    )
+    .default([]),
+});
+export type OffsetFetchResponse = z.output<typeof offsetFetchResponseSchema>;

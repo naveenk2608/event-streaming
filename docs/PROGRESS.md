@@ -2,34 +2,27 @@
 
 ## Resume here
 
-- **Current phase:** Phase 5: Consumer groups, in progress (uncommitted work in the tree at the time of this commit). Phases 0-4 are done and tagged `phase-0`..`phase-4`.
-- **Done so far (Phase 4):** the replication core.
-  - Protocol: AlterPartition (14) and OffsetsForLeaderEpoch (15) schemas; LeaderAndIsr now carries `liveLeaders`.
-  - `Partition` (leader side):
-    - Follower LEO comes from fetch offsets, with Kafka-style lastCaughtUp (caught up to the leader LEO now, or to the LEO at the follower's previous fetch).
-    - HW = min LEO over the ISR (held while a member is unheard).
-    - `maybeShrinkIsr` (replica.lag.time.max.ms) and `maybeExpandIsr` (LEO >= HW and >= the leader epoch start); one AlterPartition in flight at a time.
-    - `effectiveMinInsyncReplicas` (ADR 0004).
-  - `ReplicaManager`: `acks=all` fails fast with NOT_ENOUGH_REPLICAS when the ISR is too small; otherwise `DelayedProduce` waits in `producePurgatory` until HW covers the batch (REQUEST_TIMED_OUT on timeout, NOT_LEADER_OR_FOLLOWER if leadership moves). Also follower-fetch recording, `offsetsForLeaderEpoch`, and the ISR check timer.
-  - `ReplicaFetcher`/`ReplicaFetcherManager`: one fetcher per leader; truncate first (leader-epoch via OffsetsForLeaderEpoch, or `highWatermark` mode), then fetch with replicaId + LEO and append as follower. OFFSET_OUT_OF_RANGE either truncates or restarts at the leader's log start. `pause()`/`resume()` are test hooks.
-  - Controller:
-    - `electLeaders()` on activation and liveness changes. Dead brokers leave ISRs; the first live ISR replica in preferred order becomes leader. With no live ISR replica the partition goes offline, keeping its last ISR (or unclean election if enabled). Writes are epoch-fenced.
-    - `alterPartition()` checks the leader epoch and partition epoch.
-    - Sends to brokers are ordered per broker and not awaited by the liveness loop or AlterPartition.
-  - Broker: roles and fetchers from LeaderAndIsr, `proposeIsr` → AlterPartition, routes for AlterPartition/OffsetsForLeaderEpoch, `replication` config (lagTimeMaxMs, fetchMaxWaitMs, fetchMaxBytes, minInsyncReplicas, truncation).
-  - `PartitionLog.truncateFullyAndStartAt`.
-  - Tests in `tests/integration/replication.test.ts`: byte-identical replicas, ISR shrink/grow around a paused follower (Done-when 2), NOT_ENOUGH_REPLICAS with 2 of 3 down (Done-when 3), failover keeps acked records and the old leader rejoins, and a broker restarted within one heartbeat TTL is handled as failed then rejoined.
-  - Bounce detection: the heartbeat value is a per-start incarnation, and the controller handles a changed incarnation as a failure followed by a startup.
-  - `tests/helpers/verifier.ts` (`ChaosVerifier`, `seededRandom`) and `tests/integration/verifier.test.ts`: 20 seeded leader kills under `acks=all` load. No lost acked records, per-key order holds, and nothing a consumer saw vanished (Done-when 1; about 115 s locally).
-  - `tests/integration/truncation.test.ts`: the double failure (leader dies, the new leader dies right after a follower truncated). High-watermark truncation loses acked records; leader-epoch truncation keeps them all. The fetcher test hooks are `holdAfterTruncation` and `needsTruncation(key)`.
-  - `packages/broker/test/partition.test.ts`: HW, lag/caught-up rule, shrink/expand proposals, min ISR cap.
-  - `tests/chaos/replication.test.ts` (containers): 20 seeded `docker kill` leader runs with the verifier, and a follower frozen with `docker pause` leaving and rejoining the ISR.
+- **Current phase:** Phase 5: Consumer groups. Implemented, and every "Done when" check passes locally; tick it and tag `phase-5` once the CI run for this commit is green. Phases 0-4 are done and tagged `phase-0`..`phase-4`.
+- **Done so far (Phase 5):**
+  - Protocol: FindCoordinator (6), JoinGroup (7), Heartbeat (8), LeaveGroup (9), OffsetCommit (10) and OffsetFetch (11) JSON schemas in `packages/protocol/src/messages/json.ts`, as listed in docs/PLAN.md.
+  - `packages/controller/src/group-coordinator.ts` (`GroupCoordinator`): run by the active controller and created on activation, stopped (waiting joins get NOT_COORDINATOR) on deactivation or crash. Eager rebalances assigned on the server: JoinGroup waits until every known member rejoins or `rebalance.timeout.ms` drops the stragglers, then the generation bumps. A group that was empty waits `initialRebalanceDelayMs` (300 ms) for more members first. Members silent for `session.timeout.ms` are evicted. Heartbeat and OffsetCommit check the member id and generation (UNKNOWN_MEMBER_ID / ILLEGAL_GENERATION). Offset writes go through `withControllerEpoch`. Group state lives in coordinator memory (as PLAN.md says), so a new coordinator starts every group empty at generation 0.
+  - `packages/controller/src/assignors.ts`: range and round-robin, with members sorted by id.
+  - `MetadataStore.commitOffsets`/`fetchOffsets`/`listGroups` (the `consumer_offsets` table).
+  - Broker routes for the six APIs; FindCoordinator answers with the controller from the metadata cache.
+  - Client: `GroupMembership` (`packages/client/src/group.ts`) joins, heartbeats in the background (one at a time; answers that come back after a newer join or leave are ignored), commits with member id + generation, and looks up the coordinator again on transport errors or NOT_COORDINATOR. `Consumer.subscribe()` rejoins when told to, commits before an eager rebalance, starts new partitions at their committed offsets (retrying the OffsetFetch on the next poll if it fails, never falling back to `auto.offset.reset` then), auto-commits every `autoCommitIntervalMs`, and commits + leaves on `close()`. `AdminClient.committedOffsets`/`groupLag`, `trib consume --group` (with `-n`, it rewinds to the first unprinted record per partition before committing, so it commits only what it printed) and `trib groups lag`.
+  - Tests: `packages/controller/test/assignors.test.ts`, `packages/controller/test/group-coordinator.test.ts` (rebalance timeout drops a straggler, session eviction, leave, stop), `packages/client/test/group.test.ts` (late heartbeat answer, one heartbeat in flight, OffsetFetch retry), and `tests/integration/groups.test.ts`: 3 consumers split 6 partitions 2 each (Done-when 1), a crashed consumer's partitions move within session timeout + rebalance (Done-when 2), clean leave, a stale-generation commit is rejected (Done-when 3), lag = HW - committed for the API and `trib groups lag` (Done-when 4), `trib consume --group -n` then a second run print every record exactly once, and a member resumes from committed offsets after the coordinator (the controller) dies.
+  - Delivery is at-least-once across a coordinator failover: the new coordinator does not know the old member, so the commit made while rejoining is rejected and the member re-reads from its last committed offset. That was why the failover test used to fail about half the time (it counted records instead of distinct values).
+- **Phase 4 recap (for context):** replica fetchers with leader-epoch truncation, HW = min LEO over the ISR, ISR shrink/expand through AlterPartition, `acks=all` in the produce purgatory with NOT_ENOUGH_REPLICAS, and leader election from the ISR with epoch fencing (ADR 0004 caps min ISR at the replication factor). `tests/helpers/verifier.ts` is the chaos verifier; `tests/integration/{replication,verifier,truncation}.test.ts` run in-process and `tests/chaos/replication.test.ts` runs in containers.
 - **Phase 3 recap (for context):**
-  - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment and the `Controller`.
+  - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment, the `Controller` and the group coordinator.
   - Brokers run in cluster mode (PG + Redis) and apply LeaderAndIsr/UpdateMetadata only from current controller epochs.
   - `tests/helpers/cluster.ts` is the in-process harness; `tests/chaos/` is the container harness (ADR 0003), run in CI with `gh workflow run CI --ref main`.
-- **Next step:** Phase 5. The group coordinator lives in `packages/controller/src/group-coordinator.ts` and the assignors in `assignors.ts`. The client has `group.ts` (GroupMembership) and `Consumer.subscribe`; `AdminClient.groupLag` and `trib groups lag` report lag. Tests are in `tests/integration/groups.test.ts`. Coordinator failover (the controller dies) is the last failing test: debug why the member does not resume after the coordinator moves.
-- **Implementation notes:** Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode. The dev laptop has 7.7 GB RAM: building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
+- **Next step:** check the CI run for this commit (`gh run list --limit 3`), then tick Phase 5, tag `phase-5` and push the tag. After that, Phase 6 (producer batching and idempotence).
+- **Implementation notes:**
+  - Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode.
+  - The dev laptop has 7.7 GB RAM. Building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
+  - The laptop can also run out of commit memory (page file) while the browser, VS Code and the Docker WSL VM are all open. Node then dies with "Fatal process out of memory: Zone", Git Bash cannot fork, and Windows reports "The paging file is too small". This is the machine, not the code. Check free commit with `(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory` and wait for it to recover before running tests.
+  - In Git Bash, `npm run` scripts fail with `'"node"' is not recognized`; run npm from PowerShell.
 
 ### Known issues
 

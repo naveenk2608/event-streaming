@@ -6,6 +6,7 @@ import {
   encodeJson,
   ErrorCode,
   listOffsetsResponseSchema,
+  offsetFetchResponseSchema,
   ListOffsetsTimestamp,
   ProtocolError,
   type BrokerInfo,
@@ -13,12 +14,21 @@ import {
   type TopicResult,
 } from '@tributary/protocol';
 import { ClusterClient, type ClusterClientOptions } from './cluster.js';
+import { findCoordinator } from './group.js';
 
 export interface NewTopic {
   name: string;
   partitions: number;
   replicationFactor?: number;
   config?: Record<string, string | number | boolean>;
+}
+
+export interface GroupLag {
+  topic: string;
+  partition: number;
+  committed: number;
+  highWatermark: number;
+  lag: number;
 }
 
 export interface ClusterDescription {
@@ -145,6 +155,33 @@ export class AdminClient {
       if (!err.retriable || attempt >= 5) throw err;
       await this.cluster.refreshMetadata();
     }
+  }
+
+  /** Committed offsets of a group, from its coordinator. */
+  async committedOffsets(groupId: string): Promise<{ topic: string; partition: number; offset: number }[]> {
+    const coordinator = await findCoordinator(this.cluster, groupId);
+    const conn = await this.cluster.connectionToAddress(coordinator.host, coordinator.port);
+    const res = decodeJson(
+      offsetFetchResponseSchema,
+      await conn.request(ApiKey.OffsetFetch, encodeJson({ groupId, partitions: null }), {
+        timeoutMs: 10_000,
+      }),
+      'OffsetFetch response',
+    );
+    if (res.errorCode !== ErrorCode.NONE)
+      throw new ProtocolError(res.errorCode as ErrorCode, `OffsetFetch ${groupId}`);
+    return res.offsets.map((o) => ({ topic: o.topic, partition: o.partition, offset: o.offset }));
+  }
+
+  /** Lag per committed partition: the partition's high watermark minus the group's committed offset. */
+  async groupLag(groupId: string): Promise<GroupLag[]> {
+    const committed = await this.committedOffsets(groupId);
+    const out: GroupLag[] = [];
+    for (const c of committed) {
+      const highWatermark = await this.listOffset(c.topic, c.partition, 'latest');
+      out.push({ ...c, committed: c.offset, highWatermark, lag: Math.max(0, highWatermark - c.offset) });
+    }
+    return out;
   }
 
   async close(): Promise<void> {

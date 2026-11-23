@@ -92,6 +92,11 @@ export class ClusterClient {
     return this.meta?.brokers.find((b) => b.brokerId === brokerId);
   }
 
+  /** A connection to a broker by address (shared with every other request to that address). */
+  connectionToAddress(host: string, port: number): Promise<BrokerConnection> {
+    return this.connectTo(host, port);
+  }
+
   /** A connection to any reachable broker: known brokers first, then the bootstrap list. */
   async anyConnection(): Promise<BrokerConnection> {
     const candidates = [...(this.meta?.brokers ?? []), ...this.bootstrap];

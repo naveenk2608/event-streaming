@@ -174,6 +174,7 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
       new Option('--from <position>', 'start position').choices(['earliest', 'latest']).default('latest'),
     )
     .option('-p, --partition <n>', 'only this partition', (v) => Number(v))
+    .option('-g, --group <group>', 'consume as a member of this consumer group')
     .option('-n, --max-messages <n>', 'stop after this many records', (v) => Number(v))
     .option('-t, --timeout-ms <ms>', 'stop after this long without new records', (v) => Number(v))
     .addOption(
@@ -185,33 +186,74 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
         opts: {
           from: 'earliest' | 'latest';
           partition?: number;
+          group?: string;
           maxMessages?: number;
           timeoutMs?: number;
           format: string;
         },
       ) => {
         const c = cluster(program.opts());
-        const meta = await c.topic(topic);
-        const assignment: TopicPartition[] =
-          opts.partition !== undefined
-            ? [{ topic, partition: opts.partition }]
-            : meta.partitions.map((p) => ({ topic, partition: p.partition }));
+        if (opts.group !== undefined && opts.partition !== undefined) {
+          throw new Error('--partition cannot be combined with --group (the group assigns partitions)');
+        }
         const consumer = new Consumer(c, { autoOffsetReset: opts.from });
-        consumer.assign(assignment);
+        if (opts.group !== undefined) {
+          consumer.subscribe([topic], { groupId: opts.group });
+        } else {
+          const meta = await c.topic(topic);
+          const assignment: TopicPartition[] =
+            opts.partition !== undefined
+              ? [{ topic, partition: opts.partition }]
+              : meta.partitions.map((p) => ({ topic, partition: p.partition }));
+          consumer.assign(assignment);
+        }
         let count = 0;
         let idleSince = Date.now();
-        for (;;) {
-          const records = await consumer.poll(500);
-          for (const r of records) {
-            out(formatRecord(r, opts.format));
-            count += 1;
-            if (opts.maxMessages !== undefined && count >= opts.maxMessages) return;
+        try {
+          for (;;) {
+            const records = await consumer.poll(500);
+            for (const [i, r] of records.entries()) {
+              out(formatRecord(r, opts.format));
+              count += 1;
+              if (opts.maxMessages !== undefined && count >= opts.maxMessages) {
+                if (opts.group !== undefined) {
+                  // A poll can return more than was printed: rewind each partition to its first unprinted
+                  // record, so the commit covers exactly what was printed and the next member starts there.
+                  const rewound = new Set<number>();
+                  for (const rest of records.slice(i + 1)) {
+                    if (rewound.has(rest.partition)) continue;
+                    consumer.seek(rest.topic, rest.partition, rest.offset);
+                    rewound.add(rest.partition);
+                  }
+                  await consumer.commitSync();
+                }
+                return;
+              }
+            }
+            if (records.length > 0) idleSince = Date.now();
+            else if (opts.timeoutMs !== undefined && Date.now() - idleSince >= opts.timeoutMs) return;
           }
-          if (records.length > 0) idleSince = Date.now();
-          else if (opts.timeoutMs !== undefined && Date.now() - idleSince >= opts.timeoutMs) return;
+        } finally {
+          await consumer.close();
         }
       },
     );
+
+  const groups = program.command('groups').description('inspect consumer groups');
+  groups
+    .command('lag <group>')
+    .description('committed offset, high watermark and lag per partition')
+    .action(async (group: string) => {
+      const admin = new AdminClient(cluster(program.opts()));
+      const rows = await admin.groupLag(group);
+      if (rows.length === 0) {
+        out(`Group ${group} has no committed offsets`);
+        return;
+      }
+      out('TOPIC	PARTITION	COMMITTED	HIGH-WATERMARK	LAG');
+      for (const r of rows) out(`${r.topic}	${r.partition}	${r.committed}	${r.highWatermark}	${r.lag}`);
+      out(`Total lag: ${rows.reduce((n, r) => n + r.lag, 0)}`);
+    });
 
   try {
     await program.parseAsync(argv, { from: 'user' });

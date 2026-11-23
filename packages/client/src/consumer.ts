@@ -11,6 +11,7 @@ import {
 } from '@tributary/protocol';
 import { AdminClient } from './admin.js';
 import { ClusterClient, type ClusterClientOptions } from './cluster.js';
+import { GroupMembership, type GroupOptions } from './group.js';
 
 export interface ConsumerOptions {
   /** Where to start when a partition has no position: 'earliest' or 'latest' (default). */
@@ -43,8 +44,12 @@ export interface ConsumerRecord {
 const tpKey = (topic: string, partition: number): string => `${topic}\u0000${partition}`;
 
 /**
- * Reads records from partitions it is assigned by hand (`assign`). Each poll fetches from every assigned
+ * Reads records either from partitions assigned by hand (`assign`) or as a member of a consumer group
+ * (`subscribe`), where the coordinator splits the partitions. Each poll fetches from every assigned
  * partition's leader, in parallel per leader, and returns records in order within each partition.
+ *
+ * In a group, offsets are committed after processing: positions advance when poll returns records, and the
+ * next poll (or the auto-commit interval) commits them, so a crash in between replays a few records.
  */
 export class Consumer {
   readonly cluster: ClusterClient;
@@ -53,6 +58,13 @@ export class Consumer {
   private readonly options: Required<ConsumerOptions>;
   private assigned: TopicPartition[] = [];
   private readonly positions = new Map<string, number>();
+  private group: GroupMembership | undefined;
+  private lastCommitAt = 0;
+  /**
+   * Partitions from the latest join whose committed offsets are not loaded yet. Until they are, poll retries
+   * the load instead of fetching, so a failed OffsetFetch never falls back to auto.offset.reset.
+   */
+  private offsetsToLoad: TopicPartition[] | undefined;
 
   constructor(cluster: ClusterClient | ClusterClientOptions, options: ConsumerOptions = {}) {
     this.ownsCluster = !(cluster instanceof ClusterClient);
@@ -65,6 +77,59 @@ export class Consumer {
       maxPartitionFetchBytes: options.maxPartitionFetchBytes ?? 1024 * 1024,
       fetchMaxBytes: options.fetchMaxBytes ?? 50 * 1024 * 1024,
     };
+  }
+
+  /** Joins a consumer group for these topics; the coordinator assigns the partitions on the next poll. */
+  subscribe(topics: string[], group: GroupOptions): void {
+    this.group = new GroupMembership(this.cluster, topics, group, this.cluster.logger);
+    this.assigned = [];
+    this.positions.clear();
+    this.offsetsToLoad = undefined;
+  }
+
+  /** The group membership, when subscribed (member id, generation). */
+  get membership(): GroupMembership | undefined {
+    return this.group;
+  }
+
+  /** Commits the current positions to the group now. */
+  async commitSync(): Promise<void> {
+    if (!this.group) throw new Error('commitSync needs a group (subscribe first)');
+    await this.group.commit(this.currentPositions());
+    this.lastCommitAt = performance.now();
+  }
+
+  private currentPositions(): { topic: string; partition: number; offset: number }[] {
+    return this.assigned.flatMap((tp) => {
+      const offset = this.positions.get(tpKey(tp.topic, tp.partition));
+      return offset === undefined ? [] : [{ topic: tp.topic, partition: tp.partition, offset }];
+    });
+  }
+
+  /** Rejoins the group after a rebalance and starts each new partition at its committed offset. */
+  private async rejoin(group: GroupMembership): Promise<void> {
+    if (group.generation >= 0 && (group.options.autoCommit ?? true)) {
+      // Commit what was processed before giving the partitions up (eager rebalance).
+      await group.commit(this.currentPositions()).catch(() => undefined);
+    }
+    const assignment = await group.join();
+    this.assigned = assignment;
+    this.positions.clear();
+    this.offsetsToLoad = assignment;
+    await this.loadCommitted(group);
+  }
+
+  /** Starts each newly assigned partition at its committed offset (auto.offset.reset covers the rest). */
+  private async loadCommitted(group: GroupMembership): Promise<void> {
+    const partitions = this.offsetsToLoad;
+    if (!partitions) return;
+    if (partitions.length > 0) {
+      for (const c of await group.committed(partitions)) {
+        if (c.offset >= 0) this.positions.set(tpKey(c.topic, c.partition), c.offset);
+      }
+    }
+    this.offsetsToLoad = undefined;
+    this.lastCommitAt = performance.now();
   }
 
   /** Replaces the assignment. Positions of partitions that stay assigned are kept. */
@@ -96,7 +161,20 @@ export class Consumer {
 
   /** Fetches once from every assigned partition and returns the records, in order per partition. */
   async poll(maxWaitMs = this.options.fetchMaxWaitMs): Promise<ConsumerRecord[]> {
-    if (this.assigned.length === 0) return [];
+    const group = this.group;
+    if (group) {
+      if (group.needsRejoin) await this.rejoin(group);
+      else await this.loadCommitted(group);
+      const interval = group.options.autoCommitIntervalMs ?? 5_000;
+      if ((group.options.autoCommit ?? true) && performance.now() - this.lastCommitAt >= interval) {
+        await group.commit(this.currentPositions()).catch(() => undefined);
+        this.lastCommitAt = performance.now();
+      }
+    }
+    if (this.assigned.length === 0) {
+      if (group) await new Promise((r) => setTimeout(r, Math.min(maxWaitMs, 100)));
+      return [];
+    }
     for (const tp of this.assigned) {
       if (!this.positions.has(tpKey(tp.topic, tp.partition))) await this.resetPosition(tp);
     }
@@ -181,7 +259,19 @@ export class Consumer {
     return records;
   }
 
+  /** Leaves the group (committing first when auto-commit is on) and closes owned connections. */
   async close(): Promise<void> {
+    if (this.group) {
+      if ((this.group.options.autoCommit ?? true) && this.group.generation >= 0) {
+        await this.group.commit(this.currentPositions()).catch(() => undefined);
+      }
+      await this.group.leave();
+    }
     if (this.ownsCluster) await this.cluster.close();
+  }
+
+  /** Test hook: stop heartbeating without leaving the group, like a crashed process. */
+  abandon(): void {
+    this.group?.stopHeartbeats();
   }
 }

@@ -1,5 +1,11 @@
 /** Metadata store, election, replica assignment and group coordinator. */
 export { assignReplicas } from './assignment.js';
+export { assignPartitions, type AssignorMember, type AssignorName } from './assignors.js';
+export {
+  GroupCoordinator,
+  type GroupCoordinatorOptions,
+  type GroupDescription,
+} from './group-coordinator.js';
 export {
   coordinationConfigSchema,
   DEFAULT_PG_URL,

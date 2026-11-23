@@ -11,6 +11,12 @@ import {
   ErrorCode,
   isApiKey,
   alterPartitionRequestSchema,
+  findCoordinatorRequestSchema,
+  heartbeatRequestSchema,
+  joinGroupRequestSchema,
+  leaveGroupRequestSchema,
+  offsetCommitRequestSchema,
+  offsetFetchRequestSchema,
   leaderAndIsrRequestSchema,
   offsetsForLeaderEpochRequestSchema,
   listOffsetsRequestSchema,
@@ -19,6 +25,12 @@ import {
   metadataRequestSchema,
   updateMetadataRequestSchema,
   type AlterPartitionResponse,
+  type FindCoordinatorResponse,
+  type HeartbeatResponse,
+  type JoinGroupResponse,
+  type LeaveGroupResponse,
+  type OffsetCommitResponse,
+  type OffsetFetchResponse,
   type CreateTopicsResponse,
   type OffsetsForLeaderEpochResponse,
   type LeaderAndIsrResponse,
@@ -48,6 +60,12 @@ export interface BrokerRuntime {
   offsetsForLeaderEpoch(
     request: ReturnType<typeof offsetsForLeaderEpochRequestSchema.parse>,
   ): OffsetsForLeaderEpochResponse;
+  findCoordinator(request: ReturnType<typeof findCoordinatorRequestSchema.parse>): FindCoordinatorResponse;
+  joinGroup(request: ReturnType<typeof joinGroupRequestSchema.parse>): Promise<JoinGroupResponse>;
+  heartbeat(request: ReturnType<typeof heartbeatRequestSchema.parse>): HeartbeatResponse;
+  leaveGroup(request: ReturnType<typeof leaveGroupRequestSchema.parse>): LeaveGroupResponse;
+  offsetCommit(request: ReturnType<typeof offsetCommitRequestSchema.parse>): Promise<OffsetCommitResponse>;
+  offsetFetch(request: ReturnType<typeof offsetFetchRequestSchema.parse>): Promise<OffsetFetchResponse>;
   updateMetadata(
     request: ReturnType<typeof updateMetadataRequestSchema.parse>,
   ): Promise<UpdateMetadataResponse>;
@@ -66,6 +84,17 @@ export function errorResponseBody(apiKey: number, errorCode: ErrorCode): FrameBo
       return encodeJson({ errorCode, partitions: [] });
     case ApiKey.UpdateMetadata:
       return encodeJson({ errorCode });
+    case ApiKey.FindCoordinator:
+      return encodeJson({ errorCode, coordinator: null });
+    case ApiKey.JoinGroup:
+      return encodeJson({ errorCode, generation: -1, memberId: '', members: [], assignment: [] });
+    case ApiKey.Heartbeat:
+    case ApiKey.LeaveGroup:
+      return encodeJson({ errorCode });
+    case ApiKey.OffsetCommit:
+      return encodeJson({ errorCode, results: [] });
+    case ApiKey.OffsetFetch:
+      return encodeJson({ errorCode, offsets: [] });
     case ApiKey.AlterPartition:
       return encodeJson({
         errorCode,
@@ -168,6 +197,34 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
           const req = decodeJson(leaderAndIsrRequestSchema, request.body, 'LeaderAndIsr request');
           return encodeJson(await rt.leaderAndIsr(req));
         }
+        case ApiKey.FindCoordinator:
+          return encodeJson(
+            rt.findCoordinator(
+              decodeJson(findCoordinatorRequestSchema, request.body, 'FindCoordinator request'),
+            ),
+          );
+        case ApiKey.JoinGroup:
+          return encodeJson(
+            await rt.joinGroup(decodeJson(joinGroupRequestSchema, request.body, 'JoinGroup request')),
+          );
+        case ApiKey.Heartbeat:
+          return encodeJson(
+            rt.heartbeat(decodeJson(heartbeatRequestSchema, request.body, 'Heartbeat request')),
+          );
+        case ApiKey.LeaveGroup:
+          return encodeJson(
+            rt.leaveGroup(decodeJson(leaveGroupRequestSchema, request.body, 'LeaveGroup request')),
+          );
+        case ApiKey.OffsetCommit:
+          return encodeJson(
+            await rt.offsetCommit(
+              decodeJson(offsetCommitRequestSchema, request.body, 'OffsetCommit request'),
+            ),
+          );
+        case ApiKey.OffsetFetch:
+          return encodeJson(
+            await rt.offsetFetch(decodeJson(offsetFetchRequestSchema, request.body, 'OffsetFetch request')),
+          );
         case ApiKey.AlterPartition: {
           const req = decodeJson(alterPartitionRequestSchema, request.body, 'AlterPartition request');
           return encodeJson(await rt.alterPartition(req));

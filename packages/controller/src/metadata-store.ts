@@ -191,4 +191,61 @@ export class MetadataStore {
     );
     return (res.rowCount ?? 0) === 1;
   }
+
+  /** Upserts committed offsets (the next offset to read) for a group. */
+  async commitOffsets(
+    client: pg.PoolClient,
+    groupId: string,
+    offsets: readonly { topic: string; partition: number; offset: number; metadata: string | null }[],
+  ): Promise<void> {
+    for (const o of offsets) {
+      await client.query(
+        `INSERT INTO consumer_offsets (group_id, topic, partition, committed, metadata, committed_at)
+         VALUES ($1, $2, $3, $4, $5, now())
+         ON CONFLICT (group_id, topic, partition)
+         DO UPDATE SET committed = EXCLUDED.committed, metadata = EXCLUDED.metadata, committed_at = now()`,
+        [groupId, o.topic, o.partition, o.offset, o.metadata],
+      );
+    }
+  }
+
+  /** Committed offsets of a group: every partition, or just the ones asked for. */
+  async fetchOffsets(
+    groupId: string,
+    partitions: readonly { topic: string; partition: number }[] | null,
+  ): Promise<{ topic: string; partition: number; offset: number; metadata: string | null }[]> {
+    const res = await this.pool.query<{
+      topic: string;
+      partition: number;
+      committed: string;
+      metadata: string | null;
+    }>(
+      'SELECT topic, partition, committed, metadata FROM consumer_offsets WHERE group_id = $1 ORDER BY topic, partition',
+      [groupId],
+    );
+    const rows = res.rows.map((r) => ({
+      topic: r.topic,
+      partition: r.partition,
+      offset: Number(r.committed),
+      metadata: r.metadata,
+    }));
+    if (partitions === null) return rows;
+    return partitions.map(
+      (p) =>
+        rows.find((r) => r.topic === p.topic && r.partition === p.partition) ?? {
+          topic: p.topic,
+          partition: p.partition,
+          offset: -1,
+          metadata: null,
+        },
+    );
+  }
+
+  /** Every group that has committed an offset. */
+  async listGroups(): Promise<string[]> {
+    const res = await this.pool.query<{ group_id: string }>(
+      'SELECT DISTINCT group_id FROM consumer_offsets ORDER BY group_id',
+    );
+    return res.rows.map((r) => r.group_id);
+  }
 }

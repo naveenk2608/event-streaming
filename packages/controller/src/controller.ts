@@ -16,6 +16,7 @@ import {
   type UpdateMetadataRequest,
 } from '@tributary/protocol';
 import { assignReplicas } from './assignment.js';
+import { GroupCoordinator } from './group-coordinator.js';
 import { liveBrokers } from './heartbeat.js';
 import { ControllerLease } from './lease.js';
 import {
@@ -63,6 +64,8 @@ export interface ControllerOptions {
   timings?: Partial<ControllerTimings>;
   /** default.replication.factor for CreateTopics requests that omit it. */
   defaultReplicationFactor?: number;
+  /** How long a new group waits for more members before its first assignment. Default 300 ms. */
+  initialRebalanceDelayMs?: number;
   random?: () => number;
   onActiveChange?: (active: boolean, epoch: number) => void;
 }
@@ -102,6 +105,7 @@ export class Controller {
   private readonly resync = new Set<number>();
   /** Requests to one broker go out in order, so it never applies an older snapshot after a newer one. */
   private readonly brokerQueues = new Map<number, SerialQueue>();
+  private groupCoordinator: GroupCoordinator | undefined;
 
   /** Test-only fault injection: runs after the lease check, before the action (simulates a pause there). */
   readonly testHooks: { beforeAction?: (action: string) => Promise<void> } = {};
@@ -174,6 +178,15 @@ export class Controller {
       this.log.info({ controllerEpoch: this.epoch }, 'became controller');
       this.options.onActiveChange?.(true, this.epoch);
       await this.loadState();
+      const epoch = this.epoch;
+      this.groupCoordinator = new GroupCoordinator({
+        store: this.options.store,
+        logger: this.log.child({ component: 'group-coordinator' }),
+        partitionCount: (topic) => this.topics.get(topic)?.partitionCount,
+        controllerEpoch: () => epoch,
+        initialRebalanceDelayMs: this.options.initialRebalanceDelayMs,
+      });
+      this.groupCoordinator.start();
       await this.syncAll();
       this.livenessTimer = setInterval(() => {
         if (this.livenessRunning || !this.active) return;
@@ -211,6 +224,8 @@ export class Controller {
     this.renewTimer = undefined;
     this.livenessTimer = undefined;
     this.lease.forget();
+    this.groupCoordinator?.stop();
+    this.groupCoordinator = undefined;
     this.log.warn({ controllerEpoch: this.epoch, reason }, 'stopped being controller');
     this.options.onActiveChange?.(false, this.epoch);
     this.scheduleElection(this.timings.electionIntervalMs);
@@ -747,7 +762,14 @@ export class Controller {
     this.active = false;
     if (this.renewTimer) clearInterval(this.renewTimer);
     if (this.livenessTimer) clearInterval(this.livenessTimer);
+    this.groupCoordinator?.stop();
+    this.groupCoordinator = undefined;
     if (wasActive) await this.lease.release().catch(() => undefined);
+  }
+
+  /** The group coordinator, present only while this broker is the active controller. */
+  get coordinator(): GroupCoordinator | undefined {
+    return this.isActive ? this.groupCoordinator : undefined;
   }
 
   /** Abrupt stop for crash tests: timers die, the lease is left to expire on its own. */
@@ -757,6 +779,8 @@ export class Controller {
     for (const t of [this.electionTimer, this.renewTimer, this.livenessTimer]) {
       if (t) clearTimeout(t);
     }
+    this.groupCoordinator?.stop();
+    this.groupCoordinator = undefined;
     this.lease.forget();
   }
 }

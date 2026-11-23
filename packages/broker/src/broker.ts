@@ -370,6 +370,32 @@ export class Broker {
               partitionEpoch: -1,
             }),
       offsetsForLeaderEpoch: (req) => this.replicas.offsetsForLeaderEpoch(req),
+      // The active controller coordinates every group; any broker can say which one that is.
+      findCoordinator: () => {
+        const coordinator = this.metadata.brokers().find((b) => b.brokerId === this.metadata.controllerId);
+        return coordinator
+          ? { errorCode: ErrorCode.NONE, coordinator }
+          : { errorCode: ErrorCode.NOT_COORDINATOR, coordinator: null };
+      },
+      joinGroup: (req) =>
+        this.controller.coordinator?.joinGroup(req) ??
+        Promise.resolve({
+          errorCode: ErrorCode.NOT_COORDINATOR,
+          generation: -1,
+          memberId: '',
+          members: [],
+          assignment: [],
+        }),
+      heartbeat: (req) =>
+        this.controller.coordinator?.heartbeat(req) ?? { errorCode: ErrorCode.NOT_COORDINATOR },
+      leaveGroup: (req) =>
+        this.controller.coordinator?.leaveGroup(req) ?? { errorCode: ErrorCode.NOT_COORDINATOR },
+      offsetCommit: (req) =>
+        this.controller.coordinator?.commitOffsets(req) ??
+        Promise.resolve({ errorCode: ErrorCode.NOT_COORDINATOR, results: [] }),
+      offsetFetch: (req) =>
+        this.controller.coordinator?.fetchOffsets(req) ??
+        Promise.resolve({ errorCode: ErrorCode.NOT_COORDINATOR, offsets: [] }),
     };
     const handler = createRequestHandler(runtime);
     const server = createServer((socket: Socket) => {
