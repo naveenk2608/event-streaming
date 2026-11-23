@@ -1,9 +1,9 @@
-# Progress
+﻿# Progress
 
 ## Resume here
 
-- **Current phase:** Phase 5: Consumer groups. Implemented, and every "Done when" check passes locally; tick it and tag `phase-5` once the CI run for this commit is green. Phases 0-4 are done and tagged `phase-0`..`phase-4`.
-- **Done so far (Phase 5):**
+- **Current phase:** Phase 6: Producer upgrades (batching and idempotence), starting. Phases 0-5 are done and tagged `phase-0`..`phase-5`.
+- **Phase 5 recap (done):**
   - Protocol: FindCoordinator (6), JoinGroup (7), Heartbeat (8), LeaveGroup (9), OffsetCommit (10) and OffsetFetch (11) JSON schemas in `packages/protocol/src/messages/json.ts`, as listed in docs/PLAN.md.
   - `packages/controller/src/group-coordinator.ts` (`GroupCoordinator`): run by the active controller and created on activation, stopped (waiting joins get NOT_COORDINATOR) on deactivation or crash. Eager rebalances assigned on the server: JoinGroup waits until every known member rejoins or `rebalance.timeout.ms` drops the stragglers, then the generation bumps. A group that was empty waits `initialRebalanceDelayMs` (300 ms) for more members first. Members silent for `session.timeout.ms` are evicted. Heartbeat and OffsetCommit check the member id and generation (UNKNOWN_MEMBER_ID / ILLEGAL_GENERATION). Offset writes go through `withControllerEpoch`. Group state lives in coordinator memory (as PLAN.md says), so a new coordinator starts every group empty at generation 0.
   - `packages/controller/src/assignors.ts`: range and round-robin, with members sorted by id.
@@ -17,7 +17,7 @@
   - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment, the `Controller` and the group coordinator.
   - Brokers run in cluster mode (PG + Redis) and apply LeaderAndIsr/UpdateMetadata only from current controller epochs.
   - `tests/helpers/cluster.ts` is the in-process harness; `tests/chaos/` is the container harness (ADR 0003), run in CI with `gh workflow run CI --ref main`.
-- **Next step:** check the CI run for this commit (`gh run list --limit 3`), then tick Phase 5, tag `phase-5` and push the tag. After that, Phase 6 (producer batching and idempotence).
+- **Next step:** Phase 6. Plan: (1) broker idempotence: InitProducerId (16) from the controller via `producer_id_seq`, and per-partition producer state (last 5 batches per producer) checked inside the log append queue, updated on leader and follower appends, rebuilt from batch headers on open and after truncation; (2) the batching producer (`linger.ms`, `batch.size`, one Produce request per broker, `buffer.memory`, gzip, retries within `delivery.timeout.ms`, idempotence, one in-flight batch per partition); (3) `bench/` comparing it with the Phase 2 unbatched producer, recorded in `bench/results.md`; (4) a Toxiproxy test that drops produce responses.
 - **Implementation notes:**
   - Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode.
   - The dev laptop has 7.7 GB RAM. Building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
@@ -53,11 +53,11 @@
   - [x] The chaos verifier kills the leader during an `acks=all` load in 20 seeded runs and finds no lost acknowledged record (`tests/integration/verifier.test.ts` in-process, and `tests/chaos/replication.test.ts` with `docker kill`: 23/23 chaos tests green in CI run 45083452815)
   - [x] The ISR shrinks while a follower is paused and grows when it resumes (`replication.test.ts` in-process; `docker pause` in the chaos run)
   - [x] With two of three brokers down, `acks=all` writes fail with `NOT_ENOUGH_REPLICAS` (`replication.test.ts`)
-- [ ] **Phase 5: Consumer groups**
-  - [ ] Three consumers split six partitions two each
-  - [ ] Killing one consumer hands its partitions to the others within one session timeout plus a rebalance
-  - [ ] A stale-generation commit is rejected
-  - [ ] Reported lag matches HW minus the committed offset
+- [x] **Phase 5: Consumer groups**
+  - [x] Three consumers split six partitions two each (`tests/integration/groups.test.ts`)
+  - [x] Killing one consumer hands its partitions to the others within one session timeout plus a rebalance
+  - [x] A stale-generation commit is rejected
+  - [x] Reported lag matches HW minus the committed offset (API and `trib groups lag`); CI run 45101137749 green
 - [ ] **Phase 6: Producer upgrades (batching and idempotence)**
   - [ ] The benchmark shows batching beating the unbatched Phase 2 producer, recorded in `bench/results.md`
   - [ ] A test that drops produce responses through Toxiproxy to force retries finds no duplicates with idempotence on
