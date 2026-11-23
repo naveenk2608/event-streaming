@@ -374,7 +374,7 @@ The clients carry more logic than they look: the producer partitions, batches an
 
 A batch is sent when it reaches `batch.size` or has waited `linger.ms`, whichever comes first. One Produce request carries every ready batch for partitions led by the same broker. When buffered data reaches `buffer.memory`, `send()` waits, so a fast producer cannot outrun the cluster.
 
-On a retriable error the producer refreshes metadata and resends until `delivery.timeout.ms` runs out. Plain retries can duplicate or reorder records, so the idempotent producer (Phase 6) gets a producer id from InitProducerId and numbers each partition's batches.
+On a retriable error the producer refreshes metadata and resends until `delivery.timeout.ms` runs out. Plain retries can duplicate records, and with several batches per partition in flight they could reorder them too. The producer therefore keeps one batch in flight per partition (ADR 0005), and the idempotent producer (Phase 6, on by default with `acks=all`) gets a producer id from InitProducerId and numbers each partition's batches.
 
 The leader remembers the last five batch sequences per producer and partition: a duplicate gets its original offset back, and a gap gets `OUT_OF_ORDER_SEQUENCE`. That state is rebuilt from batch headers on startup and failover, because every batch carries its producer fields.
 
@@ -401,7 +401,8 @@ OffsetCommit and Heartbeat carry the generation and member id, and the coordinat
 | linger.ms | 5 | Producer |
 | buffer.memory | 32 MiB | Producer |
 | delivery.timeout.ms | 120000 | Producer |
-| max.in.flight.requests.per.connection | 5 (use 1 to keep order without idempotence) | Producer |
+| max.in.flight.requests.per.connection | 5 Produce requests per broker; each partition has at most one batch in flight, so order always holds (ADR 0005) | Producer |
+| enable.idempotence | true with acks=all (ADR 0005) | Producer |
 | fetch.min.bytes / fetch.max.wait.ms | 1 / 500 | Consumer |
 | auto.offset.reset | latest | Consumer |
 | auto.commit.interval.ms | 5000 | Consumer |

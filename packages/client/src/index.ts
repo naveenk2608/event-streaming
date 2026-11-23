@@ -15,5 +15,6 @@ export {
   Producer,
   type ProducerOptions,
   type ProducerRecord,
+  type ProducerStats,
   type RecordMetadata,
 } from './producer.js';
