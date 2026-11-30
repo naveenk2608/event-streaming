@@ -643,6 +643,12 @@ Once Phase 8 is done, pick stretch goals by what you want to learn next; the fir
 | TLS, authentication and ACLs | Encrypted connections and per-topic permissions |
 | Smarter placement | Rack-aware replicas, preferred-leader rebalancing and controlled shutdown |
 
+### Phase 9: Raft controller quorum
+
+**Build.** Replace the PostgreSQL/Redis controller lease and metadata coordination with an embedded Raft controller quorum. Replicate controller commands, metadata snapshots and group metadata through the Raft log, then fence stale controllers and brokers by Raft term and log epoch.
+
+**Done when.** A three-node controller quorum elects a leader, replicates and commits controller commands, elects a replacement after leader loss, rejects writes from followers and stale terms, and retains the existing cluster, replication and consumer-group guarantees.
+
 **Split brain from leases.** A controller that pauses past its lease (a GC pause, a sleeping laptop) can wake up still believing it leads. The monotonic-clock check stops most of that and the epochs reject what slips through, so prove it with a pause test (`docker pause`, ADR 0003) rather than trusting it.
 
 **Torn and unsynced writes.** A crash can leave half a batch at the end of a segment, which is why recovery checks lengths and CRCs before trusting anything. Data written but not yet fsynced can vanish on power loss, and replication with `acks=all` is what covers that.

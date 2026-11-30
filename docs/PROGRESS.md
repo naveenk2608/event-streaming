@@ -2,7 +2,12 @@
 
 ## Resume here
 
-- **Current phase:** Complete. Phases 0-8 are complete; phases 0-5 are tagged `phase-0`..`phase-5`, and phases 6-8 are tagged `phase-6`..`phase-8`.
+- **Current phase:** Phase 9 (stretch goal: Raft controller quorum). The documented core phases 0-8 remain complete.
+- **Done so far (Phase 9):**
+  - Added the first Raft consensus core in `packages/controller/src/raft.ts` and ADR 0006.
+  - Added a unit test scaffold for leader election, log replication and follower write rejection.
+- **Next step:** Complete Raft failover tests, then integrate controller commands and metadata snapshots.
+- **Core baseline:** Complete. Phases 0-8 are complete; phases 0-5 are tagged `phase-0`..`phase-5`, and phases 6-8 are tagged `phase-6`..`phase-8`.
 - **Done so far (Phase 8):**
   - Added [README.md](./README.md) with the architecture diagram, common commands, a one-command `npm run demo:cluster` quick start, shutdown command and CLI examples. The chaos CI job now runs three repeated matrix passes for workflow-dispatch and nightly chaos runs.
 - **Done so far (Phase 7):**
