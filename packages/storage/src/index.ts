@@ -14,6 +14,7 @@ export {
   partitionDirName,
   type LogManagerOptions,
 } from './log-manager.js';
+export { selectCompactionRecords, type LogCompactionOptions } from './log-compaction.js';
 export { INDEX_ENTRY_SIZE, OffsetIndex, type IndexEntry } from './offset-index.js';
 export {
   PartitionLog,

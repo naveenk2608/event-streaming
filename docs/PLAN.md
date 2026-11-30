@@ -643,6 +643,12 @@ Once Phase 8 is done, pick stretch goals by what you want to learn next; the fir
 | TLS, authentication and ACLs | Encrypted connections and per-topic permissions |
 | Smarter placement | Rack-aware replicas, preferred-leader rebalancing and controlled shutdown |
 
+### Phase 10: Log compaction
+
+**Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and expose compaction progress through the existing topic configuration.
+
+**Done when.** Compaction tests prove that only the latest value per key survives, old tombstones expire, null-key records remain readable, and active segments are never rewritten.
+
 ### Phase 9: Raft controller quorum
 
 **Build.** Replace the PostgreSQL/Redis controller lease and metadata coordination with an embedded Raft controller quorum. Replicate controller commands, metadata snapshots and group metadata through the Raft log, then fence stale controllers and brokers by Raft term and log epoch.

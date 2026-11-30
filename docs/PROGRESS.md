@@ -2,7 +2,11 @@
 
 ## Resume here
 
-- **Current phase:** Phase 9 (stretch goal: Raft controller quorum). The documented core phases 0-8 remain complete.
+- **Current phase:** Phase 10 (stretch goal: log compaction). Phase 9 (Raft controller quorum) has a consensus core scaffold; the existing lease controller remains active.
+- **Done so far (Phase 10):**
+  - Added the first pure log-compaction selector in `packages/storage/src/log-compaction.ts`.
+  - Added unit coverage for latest-value selection, tombstone retention and null-key records.
+- **Next step:** Integrate the selector with segment decoding and closed-segment rewriting, then add topic compaction configuration.
 - **Done so far (Phase 9):**
   - Added the first Raft consensus core in `packages/controller/src/raft.ts` and ADR 0006.
   - Added a unit test scaffold for leader election, log replication and follower write rejection.
