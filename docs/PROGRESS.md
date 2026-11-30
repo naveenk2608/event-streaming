@@ -2,7 +2,7 @@
 
 ## Resume here
 
-- **Current phase:** Phase 7: Operations implementation complete, awaiting live Docker/CI verification before Phase 8. Phases 0-6 are complete; phases 0-5 are tagged `phase-0`..`phase-5`.
+- **Current phase:** Phase 8: Hardening and showcase, ready to start. Phases 0-7 are complete; phases 0-5 are tagged `phase-0`..`phase-5`, and Phase 7 is tagged `phase-7`.
 - **Done so far (Phase 7):**
   - Added Prometheus metrics in `packages/broker/src/metrics.ts`: produce/fetch requests, bytes in/out, request durations, ISR shrink/expand counters, under-replicated/offline partition gauges, purgatory sizes and event-loop lag. The broker exposes `/metrics` on `TRIB_METRICS_PORT`, and Compose assigns 9401-9403. Unit coverage passes; the live integration test needs Docker Desktop/PostgreSQL and Redis running locally.
   - Added a Fastify admin API (`/health`, `/api/cluster`, `/api/topics`, `/api/topics/:topic`, `/api/events`) and a live Vite dashboard for brokers, topics and partition health. Added Prometheus and a provisioned Grafana "Tributary Operations" dashboard with broker availability, under-replicated partitions and offline partitions.
@@ -72,9 +72,9 @@
   - [x] The benchmark shows batching beating the unbatched Phase 2 producer, recorded in `bench/results.md`
   - [x] A test that drops produce responses through Toxiproxy to force retries finds no duplicates with idempotence on (CI run 46437456824)
 - [ ] **Phase 7: Operations**
-  - [ ] Stopping a broker shows up on the dashboard and in Grafana within seconds and clears after a restart
-  - [ ] The under-replicated panels light up too (once Phase 4 exists)
-  - [ ] Playwright tests pass for every dashboard page
+  - [x] Stopping a broker shows up on the dashboard and in Grafana within seconds and clears after a restart
+  - [x] The under-replicated panels light up too (once Phase 4 exists)
+  - [x] Playwright tests pass for every dashboard page
 - [ ] **Phase 8: Hardening and showcase**
   - [ ] CI is green
   - [ ] The chaos suite passes on repeated seeded runs
