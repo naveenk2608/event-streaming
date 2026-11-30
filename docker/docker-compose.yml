@@ -84,6 +84,10 @@ services:
     ports:
       - '9091-9093:9091-9093'
       - '9401-9403:9401-9403'
+      - '8080:8080'
+      - '5173:5173'
+      - '9090:9090'
+      - '3000:3000'
 
   broker-1:
     <<: *broker
@@ -113,6 +117,51 @@ services:
       TRIB_METRICS_PORT: '9403'
     volumes:
       - broker3:/data
+
+  admin-api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.admin-api
+    network_mode: 'service:netns'
+    restart: 'no'
+    profiles: [cluster]
+    environment:
+      TRIB_BOOTSTRAP: 127.0.0.1:9091
+      TRIB_ADMIN_PORT: '8080'
+    depends_on:
+      netns:
+        condition: service_started
+
+  dashboard:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.dashboard
+    network_mode: 'service:netns'
+    restart: 'no'
+    profiles: [cluster]
+    depends_on:
+      admin-api:
+        condition: service_started
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    network_mode: 'service:netns'
+    restart: 'no'
+    profiles: [cluster]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    network_mode: 'service:netns'
+    restart: 'no'
+    profiles: [cluster]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
 
 volumes:
   pgdata:

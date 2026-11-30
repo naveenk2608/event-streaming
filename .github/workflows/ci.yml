@@ -33,6 +33,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:dashboard
 
   integration:
     name: Integration tests
@@ -87,12 +89,20 @@ jobs:
           cache: npm
       - run: npm ci
       - run: docker compose -f docker/docker-compose.yml up -d --wait
+      - run: docker compose -f docker/docker-compose.yml --profile cluster up -d --wait
       - run: npm run migrate
       - name: Schema exists
         run: |
           docker compose -f docker/docker-compose.yml exec -T postgres \
             psql -U tributary -d tributary -v ON_ERROR_STOP=1 \
             -c "SELECT 1 FROM partitions LIMIT 1" -c "SELECT controller_epoch FROM cluster"
+      - name: Operations endpoints
+        run: |
+          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:9401/metrics
+          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:8080/health
+          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:5173/
+          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:9090/-/ready
+          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:3000/api/health
       - if: always()
         run: docker compose -f docker/docker-compose.yml down -v
 

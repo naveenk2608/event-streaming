@@ -78,8 +78,9 @@ export class Broker {
       () => {
         const partitions = this.metadata.topics().flatMap((topic) => topic.partitions);
         return {
-          underReplicatedPartitions: partitions.filter((partition) => partition.isr.length < partition.replicas.length)
-            .length,
+          underReplicatedPartitions: partitions.filter(
+            (partition) => partition.isr.length < partition.replicas.length,
+          ).length,
           offlinePartitions: partitions.filter((partition) => partition.leader < 0).length,
           fetchPurgatorySize: this.replicas.fetchPurgatory.size,
           producePurgatorySize: this.replicas.producePurgatory.size,

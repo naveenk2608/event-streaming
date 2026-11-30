@@ -190,9 +190,7 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
         }
         case ApiKey.Fetch: {
           const req = decodeFetchRequest(request.body);
-          rt.metrics.recordFetchRequest(
-            req.replicaId === CONSUMER_REPLICA_ID ? 'consumer' : 'replica',
-          );
+          rt.metrics.recordFetchRequest(req.replicaId === CONSUMER_REPLICA_ID ? 'consumer' : 'replica');
           return encodeFetchResponse(await rt.replicas.fetch(req));
         }
         case ApiKey.ListOffsets:

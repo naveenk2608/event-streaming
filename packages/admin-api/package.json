@@ -14,10 +14,14 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "tributary-admin": "./dist/bin/admin-api.js"
+  },
   "dependencies": {
-    "@tributary/common": "0.0.0",
-    "@tributary/protocol": "0.0.0",
     "@tributary/client": "0.0.0",
-    "@tributary/controller": "0.0.0"
+    "@tributary/common": "0.0.0",
+    "@tributary/controller": "0.0.0",
+    "@tributary/protocol": "0.0.0",
+    "fastify": "^5.12.8"
   }
 }
