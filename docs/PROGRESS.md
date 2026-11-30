@@ -3,6 +3,8 @@
 ## Resume here
 
 - **Current phase:** Phase 8: Hardening and showcase, ready to start. Phases 0-7 are complete; phases 0-5 are tagged `phase-0`..`phase-5`, and Phase 7 is tagged `phase-7`.
+- **Done so far (Phase 8):**
+  - Added [README.md](./README.md) with the architecture diagram, common commands, a one-command `npm run demo:cluster` quick start, shutdown command and CLI examples. The chaos CI job now runs three repeated matrix passes for workflow-dispatch and nightly chaos runs.
 - **Done so far (Phase 7):**
   - Added Prometheus metrics in `packages/broker/src/metrics.ts`: produce/fetch requests, bytes in/out, request durations, ISR shrink/expand counters, under-replicated/offline partition gauges, purgatory sizes and event-loop lag. The broker exposes `/metrics` on `TRIB_METRICS_PORT`, and Compose assigns 9401-9403. Unit coverage passes; the live integration test needs Docker Desktop/PostgreSQL and Redis running locally.
   - Added a Fastify admin API (`/health`, `/api/cluster`, `/api/topics`, `/api/topics/:topic`, `/api/events`) and a live Vite dashboard for brokers, topics and partition health. Added Prometheus and a provisioned Grafana "Tributary Operations" dashboard with broker availability, under-replicated partitions and offline partitions.

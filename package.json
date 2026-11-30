@@ -20,6 +20,8 @@
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:chaos": "vitest run --config vitest.chaos.config.ts",
     "test:dashboard": "playwright test",
+    "demo:cluster": "docker compose -f docker/docker-compose.yml --profile cluster up -d --wait && npm run migrate",
+    "demo:cluster:down": "docker compose -f docker/docker-compose.yml --profile cluster down -v",
     "migrate": "tsx --conditions=source packages/controller/src/bin/migrate.ts",
     "trib": "tsx --conditions=source packages/cli/src/bin/trib.ts",
     "broker": "tsx --conditions=source packages/broker/src/bin/broker.ts",
