@@ -7,5 +7,6 @@ export { Partition, type PartitionHooks, type PartitionOptions, type PartitionSt
 export { ReplicaFetcher, ReplicaFetcherManager, type ReplicaFetcherOptions } from './replica-fetcher.js';
 export { DelayedOperation, Purgatory } from './purgatory.js';
 export { fetchKey, ReplicaManager } from './replica-manager.js';
+export { BrokerMetrics, type BrokerMetricsState } from './metrics.js';
 export { toLogConfig } from './topic-log-config.js';
 export { ConnectionPoolTransport } from './controller-transport.js';

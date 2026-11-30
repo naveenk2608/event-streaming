@@ -24,6 +24,8 @@ export interface ConnectionOptions {
   maxFrameBytes: number;
   maxInflight: number;
   logger: Logger;
+  onRequestBytes?: (bytes: number) => void;
+  onResponseBytes?: (bytes: number) => void;
 }
 
 /**
@@ -78,6 +80,7 @@ export class ClientConnection {
   }
 
   private dispatch(frame: Buffer): void {
+    this.options.onRequestBytes?.(frame.length);
     let request: DecodedRequest;
     try {
       request = decodeRequestFrame(frame);
@@ -115,6 +118,7 @@ export class ClientConnection {
       const slot = this.slots.shift() as Slot;
       if (slot.body === null || this.closed) continue;
       const parts = encodeResponseFrame(slot.correlationId, slot.body);
+      this.options.onResponseBytes?.(parts.reduce((bytes, part) => bytes + part.length, 0));
       this.socket.cork();
       let ok = true;
       for (const part of parts) ok = this.socket.write(part);

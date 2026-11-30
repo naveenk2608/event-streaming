@@ -15,6 +15,7 @@
     "dist"
   ],
   "dependencies": {
+    "@prometheus-io/client": "^0.16.1",
     "@tributary/client": "0.0.0",
     "@tributary/common": "0.0.0",
     "@tributary/controller": "0.0.0",

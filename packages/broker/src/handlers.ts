@@ -1,5 +1,6 @@
 import {
   ApiKey,
+  CONSUMER_REPLICA_ID,
   createTopicsRequestSchema,
   decodeFetchRequest,
   decodeJson,
@@ -46,6 +47,7 @@ import type { Logger } from '@tributary/common';
 import type { MetadataCache } from './metadata/metadata-cache.js';
 import type { ReplicaManager } from './replica-manager.js';
 import type { RequestHandler } from './connection.js';
+import type { BrokerMetrics } from './metrics.js';
 
 /** What the request handlers need from the broker. */
 export interface BrokerRuntime {
@@ -53,6 +55,7 @@ export interface BrokerRuntime {
   logger: Logger;
   metadata: MetadataCache;
   replicas: ReplicaManager;
+  metrics: BrokerMetrics;
   createTopics(request: ReturnType<typeof createTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
   deleteTopics(request: ReturnType<typeof deleteTopicsRequestSchema.parse>): Promise<CreateTopicsResponse>;
   leaderAndIsr(request: ReturnType<typeof leaderAndIsrRequestSchema.parse>): Promise<LeaderAndIsrResponse>;
@@ -177,6 +180,7 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
       switch (request.apiKey) {
         case ApiKey.Produce: {
           const req = decodeProduceRequest(request.body);
+          rt.metrics.recordProduceRequest(req.acks);
           const pending = rt.replicas.produce(req);
           if (req.acks === 0) {
             pending.catch((err: unknown) => rt.logger.error({ err }, 'acks=0 produce failed'));
@@ -184,8 +188,13 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
           }
           return encodeProduceResponse(await pending);
         }
-        case ApiKey.Fetch:
-          return encodeFetchResponse(await rt.replicas.fetch(decodeFetchRequest(request.body)));
+        case ApiKey.Fetch: {
+          const req = decodeFetchRequest(request.body);
+          rt.metrics.recordFetchRequest(
+            req.replicaId === CONSUMER_REPLICA_ID ? 'consumer' : 'replica',
+          );
+          return encodeFetchResponse(await rt.replicas.fetch(req));
+        }
         case ApiKey.ListOffsets:
           return encodeJson(listOffsets(rt, request.body));
         case ApiKey.Metadata: {

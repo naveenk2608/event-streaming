@@ -35,6 +35,8 @@ export const brokerConfigSchema = z.object({
   host: z.string().default('127.0.0.1'),
   /** Client port; broker N uses 909N in Docker Compose. 0 picks a random free port. */
   port: envInt.min(0).max(65535).default(9091),
+  /** Prometheus scrape port. 0 picks a random free port (Compose assigns 9401-9403). */
+  metricsPort: envInt.min(0).max(65535).default(0),
   /** Address other brokers and clients use to reach this broker; defaults to host. */
   advertisedHost: z.string().optional(),
   dataDir: z.string().default('./data/broker-1'),
