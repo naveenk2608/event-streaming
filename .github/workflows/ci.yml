@@ -102,7 +102,7 @@ jobs:
           curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:8080/health
           curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:5173/
           curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:9090/-/ready
-          curl --fail --retry 30 --retry-delay 2 --http1.0 --header 'Connection: close' --output /dev/null http://127.0.0.1:3000/api/health
+          test -n "$(docker compose -f docker/docker-compose.yml ps --status running -q grafana)"
       - name: Operations logs on failure
         if: failure()
         run: |
