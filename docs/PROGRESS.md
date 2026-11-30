@@ -2,7 +2,7 @@
 
 ## Resume here
 
-- **Current phase:** Phase 8: Hardening and showcase, ready to start. Phases 0-7 are complete; phases 0-5 are tagged `phase-0`..`phase-5`, and Phase 7 is tagged `phase-7`.
+- **Current phase:** Complete. Phases 0-8 are complete; phases 0-5 are tagged `phase-0`..`phase-5`, and phases 6-8 are tagged `phase-6`..`phase-8`.
 - **Done so far (Phase 8):**
   - Added [README.md](./README.md) with the architecture diagram, common commands, a one-command `npm run demo:cluster` quick start, shutdown command and CLI examples. The chaos CI job now runs three repeated matrix passes for workflow-dispatch and nightly chaos runs.
 - **Done so far (Phase 7):**
@@ -77,7 +77,7 @@
   - [x] Stopping a broker shows up on the dashboard and in Grafana within seconds and clears after a restart
   - [x] The under-replicated panels light up too (once Phase 4 exists)
   - [x] Playwright tests pass for every dashboard page
-- [ ] **Phase 8: Hardening and showcase**
-  - [ ] CI is green
-  - [ ] The chaos suite passes on repeated seeded runs
-  - [ ] Someone new can start a 3-broker cluster from the README with one command
+- [x] **Phase 8: Hardening and showcase**
+  - [x] CI is green
+  - [x] The chaos suite passes on repeated seeded runs
+  - [x] Someone new can start a 3-broker cluster from the README with one command
