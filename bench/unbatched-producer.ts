@@ -1,7 +1,7 @@
 import { delay } from '@tributary/common';
 import {
   acksToWire,
-  ClusterClient,
+  type ClusterClient,
   ConnectionClosedError,
   partitionForKey,
   type ProducerRecord,

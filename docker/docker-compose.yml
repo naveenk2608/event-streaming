@@ -1,6 +1,6 @@
 # Local development stack. Credentials are local-only defaults, not secrets.
 #
-#   docker compose -f docker/docker-compose.yml up -d                     # PostgreSQL and Redis only
+#   docker compose -f docker/docker-compose.yml up -d                     # PostgreSQL, Redis and Toxiproxy
 #   docker compose -f docker/docker-compose.yml --profile cluster up -d   # plus a 3-broker cluster
 #
 # Brokers share one network namespace (the `netns` service), so each one listens on its own port
@@ -63,6 +63,17 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
+  # Fault injection for integration tests: proxies (listening on 26001-26010) in front of brokers that
+  # run in the test process on the host, reached as host.docker.internal.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    restart: unless-stopped
+    ports:
+      - '${TRIB_TOXIPROXY_PUBLISH_PORT:-8474}:8474'
+      - '26001-26010:26001-26010'
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
 
   netns:
     image: alpine:3.20

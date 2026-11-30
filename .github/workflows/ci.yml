@@ -58,6 +58,13 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 2s --health-timeout 5s --health-retries 30
+      # Proxies in front of the in-process brokers (tests/integration/toxiproxy.test.ts).
+      toxiproxy:
+        image: ghcr.io/shopify/toxiproxy:2.12.0
+        ports:
+          - 8474:8474
+          - 26001-26010:26001-26010
+        options: --add-host=host.docker.internal:host-gateway
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5

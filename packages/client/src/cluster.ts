@@ -23,6 +23,11 @@ export interface ClusterClientOptions {
   /** Timeout for each Metadata request; a broker that does not answer in time is skipped. Default 5 000 ms. */
   metadataTimeoutMs?: number;
   logger?: Logger;
+  /**
+   * Rewrites every address before connecting (bootstrap and advertised broker addresses alike), for
+   * example to reach brokers through a proxy such as Toxiproxy in tests. Default: unchanged.
+   */
+  mapAddress?: (host: string, port: number) => { host: string; port: number };
 }
 
 export function parseBootstrap(bootstrap: string[] | string): { host: string; port: number }[] {
@@ -66,9 +71,10 @@ export class ClusterClient {
     const key = `${host}:${port}`;
     const existing = this.connections.get(key);
     if (existing) return existing;
+    const target = this.options.mapAddress?.(host, port) ?? { host, port };
     const pending = BrokerConnection.connect({
-      host,
-      port,
+      host: target.host,
+      port: target.port,
       clientId: this.clientId,
       requestTimeoutMs: this.options.requestTimeoutMs,
       connectTimeoutMs: this.options.connectTimeoutMs,
