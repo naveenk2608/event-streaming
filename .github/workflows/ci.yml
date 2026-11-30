@@ -98,11 +98,15 @@ jobs:
             -c "SELECT 1 FROM partitions LIMIT 1" -c "SELECT controller_epoch FROM cluster"
       - name: Operations endpoints
         run: |
-          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:9401/metrics
-          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:8080/health
-          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:5173/
-          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:9090/-/ready
-          curl --fail --retry 30 --retry-delay 2 http://127.0.0.1:3000/api/health
+          curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:9401/metrics
+          curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:8080/health
+          curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:5173/
+          curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:9090/-/ready
+          curl --fail --retry 30 --retry-delay 2 --output /dev/null http://127.0.0.1:3000/api/health
+      - name: Operations logs on failure
+        if: failure()
+        run: |
+          docker compose -f docker/docker-compose.yml --profile cluster logs --no-color --tail 200 admin-api dashboard prometheus grafana broker-1 broker-2 broker-3
       - if: always()
         run: docker compose -f docker/docker-compose.yml down -v
 

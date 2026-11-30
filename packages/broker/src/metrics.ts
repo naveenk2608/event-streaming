@@ -152,7 +152,11 @@ export class BrokerMetrics {
       void this.registry.metrics().then(
         (body) => {
           if (response.destroyed) return;
-          response.writeHead(200, { 'content-type': this.registry.contentType });
+          response.writeHead(200, {
+            'content-type': this.registry.contentType,
+            'content-length': Buffer.byteLength(body),
+            connection: 'close',
+          });
           response.end(body);
         },
         (err: unknown) => {
