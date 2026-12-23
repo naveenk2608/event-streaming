@@ -5,7 +5,7 @@
 
 ## Context
 
-PLAN.md's CI section runs lint, typecheck and unit tests on every push, and integration tests only on pull requests. Development here is autonomous and pushes small commits straight to `main`, with no pull requests, so integration tests would never run in CI.
+PLAN.md's CI section runs lint, typecheck and unit tests on every push, and integration tests only on pull requests. Development here pushes small commits straight to `main`, with no pull requests, so integration tests would never run in CI.
 
 ## Decision
 
