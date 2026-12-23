@@ -568,6 +568,22 @@ If one track stalls, switch to another: Phases 4, 5 and 7 do not wait on each ot
 
 **Done when.** CI is green, the chaos suite passes on repeated seeded runs, and someone new can start a 3-broker cluster from the README with one command.
 
+### Phases 9 and 10: stretch goals
+
+After Phase 8 the core plan is done. The next two phases take the first two stretch goals from the table under "Stretch goals and known pitfalls", in this order.
+
+#### Phase 9: Raft controller quorum
+
+**Build.** Replace the PostgreSQL/Redis controller lease and metadata coordination with an embedded Raft controller quorum. Replicate controller commands, metadata snapshots and group metadata through the Raft log, then fence stale controllers and brokers by Raft term and log epoch.
+
+**Done when.** A three-node controller quorum elects a leader, replicates and commits controller commands, elects a replacement after leader loss, rejects writes from followers and stale terms, and retains the existing cluster, replication and consumer-group guarantees.
+
+#### Phase 10: Log compaction
+
+**Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and expose compaction progress through the existing topic configuration.
+
+**Done when.** Compaction tests prove that only the latest value per key survives, old tombstones expire, null-key records remain readable, and active segments are never rewritten.
+
 ## Developing it with Claude Code
 
 Work one phase at a time in a few focused sessions, and let each phase's "Done when" checks decide when it is finished. Claude Code reads `CLAUDE.md` at the start of every session, so the file below keeps sessions consistent without re-explaining the project.
@@ -644,18 +660,6 @@ Once Phase 8 is done, pick stretch goals by what you want to learn next; the fir
 | Schema registry | JSON Schema per topic with compatibility checks on produce |
 | TLS, authentication and ACLs | Encrypted connections and per-topic permissions |
 | Smarter placement | Rack-aware replicas, preferred-leader rebalancing and controlled shutdown |
-
-### Phase 10: Log compaction
-
-**Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and expose compaction progress through the existing topic configuration.
-
-**Done when.** Compaction tests prove that only the latest value per key survives, old tombstones expire, null-key records remain readable, and active segments are never rewritten.
-
-### Phase 9: Raft controller quorum
-
-**Build.** Replace the PostgreSQL/Redis controller lease and metadata coordination with an embedded Raft controller quorum. Replicate controller commands, metadata snapshots and group metadata through the Raft log, then fence stale controllers and brokers by Raft term and log epoch.
-
-**Done when.** A three-node controller quorum elects a leader, replicates and commits controller commands, elects a replacement after leader loss, rejects writes from followers and stale terms, and retains the existing cluster, replication and consumer-group guarantees.
 
 **Split brain from leases.** A controller that pauses past its lease (a GC pause, a sleeping laptop) can wake up still believing it leads. The monotonic-clock check stops most of that and the epochs reject what slips through, so prove it with a pause test (`docker pause`, ADR 0003) rather than trusting it.
 
