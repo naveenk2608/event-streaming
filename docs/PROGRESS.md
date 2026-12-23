@@ -2,16 +2,19 @@
 
 ## Resume here
 
-- **Current phase:** Phase 9 (Raft controller quorum), integration. Phases 0-8 and Phase 10 are complete apart from the checks that only CI can run (see Known issues). The Raft consensus core is done and tested; the PostgreSQL/Redis lease controller is still the one in use.
-- **Next step:** Phase 9 integration: run a `RaftNode` per broker for the controller quorum (FileRaftStorage under the data directory, transport over the broker protocol), replicate controller commands and metadata snapshots through it, and fence by Raft term. Keep the lease controller until the cluster, replication and consumer-group suites pass on the Raft controller (ADR 0006).
+- **Current phase:** All ten phases are complete apart from the checks that only CI can run (see Known issues). Phase 9 runs the controller on an embedded Raft quorum when a broker sets `controllerMode=raft`; lease mode (PostgreSQL and Redis) is still the default.
+- **Next step:** Run the container chaos suite with the brokers in Raft mode (add `TRIB_CONTROLLER_MODE=raft` and the voter list to `tests/chaos` and the Compose cluster). If it passes repeatedly, make Raft mode the default and decide whether to keep lease mode (ADR 0006).
+- **Done so far (Phase 9, complete):**
+  - `packages/controller/src/raft.ts`: pre-votes, check-quorum, snapshots with InstallSnapshot, `propose()` that resolves with the apply result once committed (and rejects on leadership loss or a stale expected term), batched AppendEntries, and persistence only when state changed.
+  - `packages/controller/src/metadata-image.ts`: the replicated state machine (brokers, topics, partitions, committed offsets, group generations, producer ids). Batches apply all or nothing and check each partition epoch; commands from an epoch older than the newest LeaderChange are refused.
+  - `packages/controller/src/coordination.ts` and `raft-coordination.ts`: the controller now talks to a `ControllerCoordination` (store, election, membership). `leaseCoordination` wraps the old Redis lease and PostgreSQL store; `RaftCoordination` makes the quorum leader the controller (epoch = Raft term, a LeaderChange entry first) and stops it acting once it loses leadership or majority contact.
+  - Broker: `controllerMode`, `controllerQuorumVoters` (id@host:port) and `raft.*` settings; Raft RPCs (API keys 18-20) and BrokerHeartbeat (21) on the broker port; heartbeats to every voter (`packages/broker/src/quorum-heartbeat.ts`); the quorum file `controller-quorum.json` in the data directory. Raft mode opens no PostgreSQL or Redis connection.
+  - Client fix found by the Raft-mode suite: `Consumer.poll` used to drop the records fetched from healthy leaders when one leader was unreachable, after their positions had already moved, so those records were skipped for good. It now returns them and throws only when every fetch failed.
+  - Tests: `packages/controller/test/raft.test.ts` (15), `packages/controller/test/metadata-image.test.ts` (6), `tests/integration/controller-quorum.test.ts` (8, one per Done-when item plus restart and snapshot catch-up). `npm run test:integration:raft` runs the whole integration suite on the quorum: 70 pass, and the 3 lease-only tests are skipped. Lease mode still passes all 73. Verified by hand with the real broker binaries: three brokers in Raft mode, the `trib` CLI, and a killed controller replaced with the dead broker's partitions moved in about 6 s (the 6 s session timeout).
 - **Done so far (Phase 10, complete):**
   - `PartitionLog.compact` in `packages/storage/src/partition-log.ts`, run by the retention task on topics with `cleanup.policy=compact` (or `compact,delete`). It compacts closed segments that end at or below the high watermark, which the broker passes in as the cleanable offset. The newest record per key survives, null-key records stay, and tombstones go after `delete.retention.ms`.
   - Offsets never change: rewritten batches keep their range and set the compacted attribute (bit 3); a run of emptied batches becomes one empty batch, so offsets stay contiguous for followers and recovery. A producer's newest batch stays, so idempotent resends are still duplicates. Segments are swapped through a `.tmp` file and one rename. ADR 0007 and PLAN.md's record batch table describe the format change.
   - Tests: `packages/protocol/test/record-batch.test.ts` (compacted batches), `packages/storage/test/log-compaction.test.ts` (each Done-when check, reopen, producer state, follower copies, compact-only retention) and `tests/integration/compaction.test.ts` (a replicated compacted topic; a follower that missed everything copies the compacted leader and serves it after failover).
-- **Done so far (Phase 9):**
-  - `packages/controller/src/raft.ts`: elections with randomized timeouts (re-armed every election, so split votes recover), log replication with consistency checks and follower hints, commitment by majority of current-term entries, follower commits capped at what the leader's request proved, replies from older terms ignored, and persistence of term, vote and log through `RaftStorage` (`MemoryRaftStorage`, `FileRaftStorage`) before every answer. All state changes run on one serial queue.
-  - `packages/controller/test/raft.test.ts` runs nodes over an in-memory network that can partition: one leader per term over ten seeds, ordered commit, follower and stale-term rejection, failover, a partitioned old leader in a five-node quorum stepping down and discarding its uncommitted entry, split votes, restarts and the file storage.
-  - Not done: the controller does not use it yet (see Next step), so Done-when 5 (existing guarantees on the Raft controller) is open.
 - **Done so far (Phase 8, complete):**
   - README with the architecture diagram, a one-command `npm run demo:cluster` quick start, the dashboard, benchmark and demo notes. The chaos CI job runs three repeated matrix passes on workflow-dispatch and nightly.
   - Toxiproxy between brokers: `tests/integration/network-partition.test.ts` cuts and heals replication links under the chaos verifier (replica fetchers have a `mapLeaderAddress` test hook). Passed 4 of 4 local runs.
@@ -53,7 +56,8 @@
 ### Known issues
 
 - Checks that need CI and could not run in the environment used on 2026-12-23: the Playwright dashboard tests (no browser download there), the Compose job (image builds there had no registry access) and the container chaos suite (`gh workflow run CI --ref <branch>`). Everything else, including all 64 integration tests with Toxiproxy, passed locally.
-- Phase 9 is not integrated with the controller yet (see Next step).
+- The container chaos suite has not run with the brokers in Raft mode yet (see Next step).
+- In Raft mode the admin API reads only through the brokers (`TRIB_ADMIN_USE_STORES=false`), so a stopped broker disappears from `/brokers` instead of showing as down.
 - Pause-based chaos tests (paused controller, paused follower) use `docker pause` on brokers running in containers and run in GitHub Actions on Linux, because Windows has no SIGSTOP (ADR 0003).
 
 ## Phases
@@ -96,12 +100,12 @@
   - [ ] CI is green (waiting on the pull request's run)
   - [ ] The chaos suite passes on repeated seeded runs (in-process suites pass repeatedly; the container matrix runs on workflow-dispatch)
   - [x] Someone new can start a 3-broker cluster from the README with one command
-- [ ] **Phase 9: Raft controller quorum** (stretch)
-  - [x] A three-node quorum elects a leader (`packages/controller/test/raft.test.ts`)
-  - [x] It replicates and commits commands
+- [x] **Phase 9: Raft controller quorum** (stretch)
+  - [x] A three-node quorum elects a leader (`packages/controller/test/raft.test.ts`, and among real brokers in `tests/integration/controller-quorum.test.ts`)
+  - [x] It replicates and commits commands, and every voter holds the same metadata image
   - [x] It elects a replacement after leader loss
   - [x] It rejects writes from followers and stale terms
-  - [ ] The existing cluster, replication and consumer-group guarantees hold on the Raft controller
+  - [x] The existing cluster, replication and consumer-group guarantees hold on the Raft controller (`npm run test:integration:raft`)
 - [x] **Phase 10: Log compaction** (stretch)
   - [x] Only the latest value per key survives (`packages/storage/test/log-compaction.test.ts`, `tests/integration/compaction.test.ts`)
   - [x] Old tombstones expire

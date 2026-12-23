@@ -2,7 +2,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { waitFor } from '@tributary/common';
 import { AdminClient, ClusterClient, Consumer, Producer } from '@tributary/client';
 import { ErrorCode, ProtocolError } from '@tributary/protocol';
-import { startCluster, type TestCluster } from '../helpers/cluster.js';
+import { startCluster, TEST_CONTROLLER_MODE, type TestCluster } from '../helpers/cluster.js';
+
+/**
+ * A three-voter Raft quorum loses its majority when two of three brokers die, as KRaft's would, so in Raft
+ * mode these runs use five brokers, all voters: the partition still loses two of its three replicas while a
+ * majority of voters stays up.
+ */
+const DOUBLE_FAILURE_CLUSTER = TEST_CONTROLLER_MODE === 'raft' ? { brokers: 5, voters: 5 } : { brokers: 3 };
 
 /** Reads a replica's whole log as raw bytes, straight from storage. */
 async function replicaBytes(
@@ -96,14 +103,14 @@ describe('replication and failover', () => {
     'fails acks=all writes with NOT_ENOUGH_REPLICAS when two of three brokers are down',
     { timeout: 60_000 },
     async () => {
-      tc = await startCluster({ brokers: 3 });
+      tc = await startCluster(DOUBLE_FAILURE_CLUSTER);
       client = new ClusterClient({ bootstrap: tc.bootstrap, metadataTimeoutMs: 1_000 });
       await new AdminClient(client).createTopic({ name: 'safe', partitions: 1, replicationFactor: 3 });
       await tc.waitForTopic('safe', 1);
-      const leaderId = tc.broker(1).metadata.partition('safe', 0)!.leader;
+      const { leader: leaderId, replicas } = tc.broker(1).metadata.partition('safe', 0)!;
       await new Producer(client, { acks: 'all' }).send({ topic: 'safe', value: 'ok' });
 
-      for (const id of [1, 2, 3].filter((x) => x !== leaderId)) await tc.killBroker(id);
+      for (const id of replicas.filter((x) => x !== leaderId)) await tc.killBroker(id);
       const survivor = tc.broker(leaderId);
       await waitFor(() => survivor.replicas.get('safe', 0)!.currentState.isr.join() === String(leaderId), {
         timeoutMs: 20_000,

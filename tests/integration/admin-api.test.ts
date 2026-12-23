@@ -13,9 +13,11 @@ import {
   type TopicView,
 } from '@tributary/admin-api';
 import { createLogger } from '@tributary/common';
-import { startCluster, type TestCluster } from '../helpers/cluster.js';
+import { startCluster, TEST_CONTROLLER_MODE, type TestCluster } from '../helpers/cluster.js';
 
-describe('admin API against a live cluster', () => {
+// These tests read PostgreSQL and the Redis event channel, which a Raft-mode cluster does not have; in Raft
+// mode the admin API runs with TRIB_ADMIN_USE_STORES=false and reads everything through the brokers.
+describe.skipIf(TEST_CONTROLLER_MODE === 'raft')('admin API against a live cluster', () => {
   let tc: TestCluster | undefined;
   let api: AdminApi | undefined;
   let pool: pg.Pool | undefined;
