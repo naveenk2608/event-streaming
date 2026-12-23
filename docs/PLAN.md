@@ -83,7 +83,6 @@ Everything is TypeScript in one npm-workspaces monorepo, with PostgreSQL and Red
 
 ```
 tributary/
-├── CLAUDE.md              # conventions Claude Code reads every session
 ├── docs/
 │   ├── PLAN.md            # this document, exported as Markdown
 │   ├── PROGRESS.md        # phase checklist, updated at the end of each session
@@ -520,7 +519,7 @@ If one track stalls, switch to another: Phases 4, 5 and 7 do not wait on each ot
 
 ### Phase 0: Foundations
 
-**Build.** The npm-workspaces monorepo with the packages from the layout above, strict TypeScript, ESLint and Prettier, Vitest, the GitHub Actions workflow, and Docker Compose with PostgreSQL and Redis. Add the shared pino logger, the zod config loader, plain SQL migration files with a small runner script, `CLAUDE.md`, `docs/PLAN.md` and `docs/PROGRESS.md`.
+**Build.** The npm-workspaces monorepo with the packages from the layout above, strict TypeScript, ESLint and Prettier, Vitest, the GitHub Actions workflow, and Docker Compose with PostgreSQL and Redis. Add the shared pino logger, the zod config loader, plain SQL migration files with a small runner script, `docs/PLAN.md` and `docs/PROGRESS.md`.
 
 **Done when.** `npm test` passes locally and in CI, `docker compose up` starts both databases, and the migration runner creates the schema from scratch.
 
@@ -587,65 +586,6 @@ After Phase 8 the core plan is done. The next two phases take the first two stre
 **Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and turn it on per topic through the existing topic configuration (`cleanup.policy=compact`, `delete.retention.ms`).
 
 **Done when.** Compaction tests prove that only the latest value per key survives, old tombstones expire, null-key records remain readable, and active segments are never rewritten.
-
-## Developing it with Claude Code
-
-Work one phase at a time in a few focused sessions, and let each phase's "Done when" checks decide when it is finished. Claude Code reads `CLAUDE.md` at the start of every session, so the file below keeps sessions consistent without re-explaining the project.
-
-### Setup
-
-Create the repository, export this doc as Markdown into `docs/PLAN.md`, and add the `CLAUDE.md` below at the root. Create `docs/PROGRESS.md` as a checklist with one line per phase, then commit all three before the first session.
-
-### Session rhythm
-
-Open each session by pointing Claude Code at the current phase in `docs/PLAN.md` and asking for a plan before any code. Review the plan, then have it write the tests first and implement until they pass. Close the session by running the full suite, ticking off `docs/PROGRESS.md`, and committing on the phase branch.
-
-Keep each session to one component, such as "segment append and roll" rather than "the storage engine". When you change a design decision, ask Claude Code to record it as a short ADR in `docs/decisions/` and update `docs/PLAN.md`, so later sessions follow the new choice. Read every diff to the record batch format, frame layout and schema closely, because those are the hardest things to change later.
-
-When a test fails only some of the time, ask for a reproduction with a fixed seed before any fix. Distributed bugs fixed without a reproduction usually come back.
-
-### CLAUDE.md
-
-```markdown
-# Tributary
-
-A Kafka-style distributed event streaming platform, written from scratch in TypeScript.
-Design: docs/PLAN.md. Progress: docs/PROGRESS.md. Decisions: docs/decisions/.
-
-## Stack
-- Node.js LTS, TypeScript strict mode, ES modules, npm workspaces (packages/*)
-- Brokers speak a custom binary protocol over TCP (node:net); the admin API is Fastify
-- PostgreSQL holds cluster metadata and consumer offsets; Redis holds the controller lease and heartbeats
-- Vitest and fast-check for tests, Playwright for the dashboard, Docker Compose for local clusters
-
-## Commands
-- npm run build / npm run typecheck / npm run lint
-- npm test (unit) / npm run test:integration / npm run test:chaos
-- docker compose -f docker/docker-compose.yml up -d
-
-## Rules
-- Work only on the current phase in docs/PROGRESS.md; do not start later phases.
-- Every change comes with tests; a phase is done only when its "Done when" checks pass.
-- Never change the record batch format, frame layout, error codes or schema without updating docs/PLAN.md and adding an ADR.
-- Every fenced request carries its epoch (controller, leader, partition, generation); never skip an epoch check.
-- Never block the event loop: no sync fs calls in request paths, and chunk long loops.
-- Use the shared pino logger and zod config loader; no console.log in packages.
-- Tests use random ports and temp directories, clean up after themselves, and never use fixed sleeps (use waitFor).
-```
-
-### Opening prompts per phase
-
-| Phase | First prompt for the phase |
-| --- | --- |
-| 0 | Read docs/PLAN.md. Plan Phase 0: the npm-workspaces monorepo with the packages in the layout, strict TypeScript, ESLint, Prettier, Vitest, the CI workflow, Docker Compose with PostgreSQL and Redis, and the migration runner. Show me the plan before writing code. |
-| 1 | Start Phase 1 with the record batch codec in packages/protocol, following the format table in docs/PLAN.md exactly. Write round-trip and fast-check tests first. |
-| 2 | Build the frame codec in packages/protocol, then a single-broker TCP server for Produce, Fetch, ListOffsets, Metadata and CreateTopics, including the fetch purgatory and socket backpressure. |
-| 3 | Add the controller: Redis lease with compare-and-set renewal, controller epoch in PostgreSQL, replica assignment, LeaderAndIsr and UpdateMetadata. Write the paused-controller fencing test first. |
-| 4 | Build the chaos verifier first, then replication: replica fetchers, ISR and HW, the acks=all purgatory, AlterPartition, leader election and HW truncation. Leader-epoch truncation comes last. |
-| 5 | Implement consumer groups with server-side range and round-robin assignors, generations, session timeouts and offsets in PostgreSQL, following the Consumer groups section. |
-| 6 | Record a produce benchmark baseline, then add batching, gzip, retries and the idempotent producer, and compare against the baseline. |
-| 7 | Add prom-client metrics to the brokers, then the Fastify admin API with SSE, the Vite dashboard and the Grafana dashboard. |
-| 8 | Run the full chaos suite with Toxiproxy, profile the hot paths, record benchmark baselines and write the README quick start. |
 
 ## Stretch goals and known pitfalls
 
