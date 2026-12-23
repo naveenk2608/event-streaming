@@ -1,5 +1,12 @@
 /** Segments, indexes, retention and crash recovery. */
-export { DEFAULT_LOG_CONFIG, logConfigSchema, resolveLogConfig, type LogConfig } from './config.js';
+export {
+  cleanupPolicySchema,
+  DEFAULT_LOG_CONFIG,
+  logConfigSchema,
+  resolveLogConfig,
+  type CleanupPolicy,
+  type LogConfig,
+} from './config.js';
 export { LogClosedError, NonContiguousAppendError, OffsetOutOfRangeError } from './errors.js';
 export {
   LEADER_EPOCH_CHECKPOINT_FILE,
@@ -23,6 +30,7 @@ export {
   type ReadOptions,
   type ReadResult,
   type SegmentInfo,
+  type CompactionResult,
 } from './partition-log.js';
 export {
   OutOfOrderSequenceError,

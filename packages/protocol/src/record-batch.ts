@@ -40,6 +40,17 @@ export type Compression = (typeof Compression)[keyof typeof Compression];
 
 const COMPRESSION_MASK = 0b111;
 
+/**
+ * Attribute bit 3: log compaction rewrote this batch (ADR 0007). It keeps its baseOffset and
+ * lastOffsetDelta, but records were removed, so recordCount can be lower than lastOffsetDelta + 1 (even 0)
+ * and each record's offsetDelta says where it sits. Producers never set it.
+ */
+export const COMPACTED_ATTRIBUTE = 0b1000;
+
+export function isCompacted(header: RecordBatchHeader): boolean {
+  return (header.attributes & COMPACTED_ATTRIBUTE) !== 0;
+}
+
 export interface RecordHeader {
   key: string;
   value: Buffer | null;
@@ -229,7 +240,10 @@ export function validateBatch(buf: Buffer): RecordBatchHeader {
   if (actual !== header.crc) {
     throw new CorruptRecordBatchError(`CRC mismatch: header says ${header.crc}, data gives ${actual}`);
   }
-  if (header.recordCount < 1 || header.lastOffsetDelta !== header.recordCount - 1) {
+  const countsOk = isCompacted(header)
+    ? header.recordCount >= 0 && header.lastOffsetDelta >= Math.max(0, header.recordCount - 1)
+    : header.recordCount >= 1 && header.lastOffsetDelta === header.recordCount - 1;
+  if (!countsOk) {
     throw new CorruptRecordBatchError(
       `Inconsistent counts: recordCount ${header.recordCount}, lastOffsetDelta ${header.lastOffsetDelta}`,
     );
@@ -279,6 +293,8 @@ export interface DecodeOptions {
 function parseRecords(header: RecordBatchHeader, section: Buffer): StoredRecord[] {
   const records: StoredRecord[] = [];
   const reader = new BufferReader(section);
+  const compacted = isCompacted(header);
+  let previousDelta = -1;
   try {
     for (let i = 0; i < header.recordCount; i++) {
       const length = reader.readVarint();
@@ -290,7 +306,15 @@ function parseRecords(header: RecordBatchHeader, section: Buffer): StoredRecord[
       r.readInt8();
       const timestampDelta = r.readVarint();
       const offsetDelta = r.readVarint();
-      if (offsetDelta !== i) throw new RangeError(`Record ${i} has offsetDelta ${offsetDelta}`);
+      if (compacted) {
+        // Removed records leave gaps, but deltas still rise and stay inside the batch's offset range.
+        if (offsetDelta <= previousDelta || offsetDelta > header.lastOffsetDelta) {
+          throw new RangeError(`Record ${i} has offsetDelta ${offsetDelta} after ${previousDelta}`);
+        }
+        previousDelta = offsetDelta;
+      } else if (offsetDelta !== i) {
+        throw new RangeError(`Record ${i} has offsetDelta ${offsetDelta}`);
+      }
       const key = r.readVarBytes();
       const value = r.readVarBytes();
       const headerCount = r.readVarint();
@@ -364,4 +388,67 @@ export function decodeRecordBatchSync(buf: Buffer, options: DecodeOptions = {}):
     }
   }
   return { header, records: parseRecords(header, section) };
+}
+
+/** The fields a compacted batch keeps from the batch it replaces. */
+export type CompactedBatchSource = Pick<
+  RecordBatchHeader,
+  | 'baseOffset'
+  | 'leaderEpoch'
+  | 'compression'
+  | 'lastOffsetDelta'
+  | 'firstTimestamp'
+  | 'maxTimestamp'
+  | 'producerId'
+  | 'producerEpoch'
+  | 'baseSequence'
+>;
+
+/**
+ * Re-encodes the records that survived compaction as one batch with the original batch's offsets, epoch,
+ * producer fields and timestamps, and the compacted attribute set. `records` must come from that batch,
+ * in offset order; it may be empty, which keeps the batch's producer state and offset range alive.
+ */
+export async function encodeCompactedBatch(
+  records: readonly StoredRecord[],
+  source: CompactedBatchSource,
+): Promise<Buffer> {
+  const out = new BufferWriter(records.length * 64 + 16);
+  const scratch = new BufferWriter(256);
+  let previous = -1;
+  for (const record of records) {
+    const delta = record.offset - source.baseOffset;
+    if (delta <= previous || delta > source.lastOffsetDelta) {
+      throw new RangeError(`Record at offset ${record.offset} is outside or out of order in its batch`);
+    }
+    previous = delta;
+    scratch.reset();
+    scratch
+      .writeInt8(0)
+      .writeVarint(record.timestamp - source.firstTimestamp)
+      .writeVarint(delta)
+      .writeVarBytes(record.key)
+      .writeVarBytes(record.value);
+    scratch.writeVarint(record.headers.length);
+    for (const h of record.headers) scratch.writeVarBytes(Buffer.from(h.key, 'utf8')).writeVarBytes(h.value);
+    out.writeVarint(scratch.length).writeRaw(scratch.toBuffer());
+  }
+  const raw = out.toBuffer();
+  const section = source.compression === Compression.Gzip && records.length > 0 ? await gzipAsync(raw) : raw;
+  const compression = records.length > 0 ? source.compression : Compression.None;
+  const buf = Buffer.allocUnsafe(BATCH_HEADER_SIZE + section.length);
+  writeInt64(buf, BatchField.baseOffset, source.baseOffset);
+  buf.writeInt32BE(buf.length - BATCH_LOG_OVERHEAD, BatchField.batchLength);
+  buf.writeInt32BE(source.leaderEpoch, BatchField.leaderEpoch);
+  buf.writeInt16BE((compression & COMPRESSION_MASK) | COMPACTED_ATTRIBUTE, BatchField.attributes);
+  buf.writeInt32BE(source.lastOffsetDelta, BatchField.lastOffsetDelta);
+  writeInt64(buf, BatchField.firstTimestamp, source.firstTimestamp);
+  writeInt64(buf, BatchField.maxTimestamp, source.maxTimestamp);
+  writeInt64(buf, BatchField.producerId, source.producerId);
+  buf.writeInt16BE(source.producerEpoch, BatchField.producerEpoch);
+  buf.writeInt32BE(source.baseSequence, BatchField.baseSequence);
+  buf.writeInt32BE(records.length, BatchField.recordCount);
+  section.copy(buf, BATCH_HEADER_SIZE);
+  buf.writeUInt32BE(crc32(buf.subarray(CRC_START)), BatchField.crc);
+  return buf;
 }

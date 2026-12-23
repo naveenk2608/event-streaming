@@ -128,17 +128,17 @@ The leader stores each batch exactly as the producer sent it, after validating i
 | batchLength | int32 | Bytes that follow this field |
 | leaderEpoch | int32 | Stamped by the leader; outside the CRC so stamping stays cheap |
 | crc | uint32 | CRC-32 of every byte after this field |
-| attributes | int16 | Bits 0–2 hold compression (0 none, 1 gzip); other bits reserved |
-| lastOffsetDelta | int32 | recordCount − 1 |
+| attributes | int16 | Bits 0–2 hold compression (0 none, 1 gzip); bit 3 marks a batch rewritten by log compaction (ADR 0007); other bits reserved |
+| lastOffsetDelta | int32 | recordCount − 1; in a compacted batch it keeps the original value, so it can be larger |
 | firstTimestamp | int64 | Unix milliseconds of the first record |
 | maxTimestamp | int64 | Largest record timestamp in the batch |
 | producerId | int64 | −1 unless the producer is idempotent |
 | producerEpoch | int16 | −1 unless the producer is idempotent |
 | baseSequence | int32 | −1 unless the producer is idempotent |
-| recordCount | int32 | Records in the batch |
+| recordCount | int32 | Records in the batch; at least 1, or 0 in a compacted batch |
 | records | bytes | The records, compressed as one block when compression is on |
 
-Each record is: length, attributes (int8, unused), timestampDelta, offsetDelta, keyLength (−1 means null), key, valueLength, value, headerCount, then each header as key length, key, value length, value. Every length and delta is a zig-zag varint, as in Protocol Buffers.
+Each record is: length, attributes (int8, unused), timestampDelta, offsetDelta, keyLength (−1 means null), key, valueLength, value, headerCount, then each header as key length, key, value length, value. Every length and delta is a zig-zag varint, as in Protocol Buffers. A record's offsetDelta equals its position in the batch, except in a compacted batch, where deltas only have to rise and stay within lastOffsetDelta. Producers may not send compacted batches; the leader rejects them as `CORRUPT_MESSAGE`.
 
 ### Append and read paths
 
@@ -154,6 +154,8 @@ On a single machine, durability comes from `flush.ms`: fsync the active segment 
 
 A background task deletes closed segments whose newest timestamp is older than `retention.ms`, or the oldest ones while the partition is over `retention.bytes`. It never deletes the active segment. Deleting moves the log start offset forward, and fetches below it get `OFFSET_OUT_OF_RANGE`.
 
+On a topic with `cleanup.policy=compact`, the same task compacts instead (Phase 10, ADR 0007). Each replica compacts its own log, and only closed segments wholly below the partition's HW, so nothing uncommitted decides what survives. It keeps the newest record per key, every null-key record, and tombstones until `delete.retention.ms` has passed. Offsets never change: a batch that loses records is rewritten with its offset range intact, and a run of batches that lose everything becomes one empty batch covering their range, so a follower's copy of a compacted log continues offset for offset. A producer's newest batch keeps a batch of its own, possibly empty, so the idempotent producer still recognises a resend. The rewrite goes to a temporary file that replaces the segment in one rename.
+
 Without a clean-shutdown marker, startup scans each partition's active segment batch by batch, checking lengths and CRCs; closed segments were fsynced when they rolled, so they are skipped. The broker truncates the file at the first torn or corrupt batch, rebuilds the index from the scan, and sets the LEO from the last valid batch.
 
 | Setting | Default | Meaning |
@@ -164,7 +166,9 @@ Without a clean-shutdown marker, startup scans each partition's active segment b
 | flush.ms | 1000 | fsync interval for the active segment; 0 means every append |
 | retention.ms | 7 days | Delete closed segments older than this |
 | retention.bytes | −1 (off) | Size cap per partition |
-| retention.check.interval.ms | 300000 (5 minutes) | How often the retention task runs |
+| retention.check.interval.ms | 300000 (5 minutes) | How often the retention and compaction task runs |
+| cleanup.policy | delete | `delete` (retention as above), `compact` (log compaction only) or `compact,delete` (both) |
+| delete.retention.ms | 86400000 (1 day) | How long compaction keeps a tombstone, measured from its record timestamp |
 
 ## Wire protocol
 
@@ -580,7 +584,7 @@ After Phase 8 the core plan is done. The next two phases take the first two stre
 
 #### Phase 10: Log compaction
 
-**Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and expose compaction progress through the existing topic configuration.
+**Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and turn it on per topic through the existing topic configuration (`cleanup.policy=compact`, `delete.retention.ms`).
 
 **Done when.** Compaction tests prove that only the latest value per key survives, old tombstones expire, null-key records remain readable, and active segments are never rewritten.
 

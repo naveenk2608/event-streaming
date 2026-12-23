@@ -119,6 +119,8 @@ export class Segment {
       // Active segments need their end offset; a missing or damaged index needs rebuilding. Both read the
       // file once without CRC checks (closed segments were fsynced when they rolled).
       await seg.rescan(!valid);
+      // A closed segment ends where the next one starts, even when compaction removed its last batches.
+      if (!options.active && options.nextBaseOffset !== undefined) seg.nextOffset = options.nextBaseOffset;
     } else {
       seg.nextOffset = options.nextBaseOffset ?? baseOffset;
       const last = index.last;
@@ -273,6 +275,17 @@ export class Segment {
       }
       if (p === 0) return; // fewer than a header's bytes left
       position += p;
+    }
+  }
+
+  /** Every byte of the segment's complete batches, for compaction (closed segments only). */
+  async readAll(): Promise<Buffer> {
+    this.readers += 1;
+    try {
+      return await this.readRange(0, this.size);
+    } finally {
+      this.readers -= 1;
+      if (this.readers === 0) for (const wake of this.idleWaiters.splice(0)) wake();
     }
   }
 

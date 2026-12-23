@@ -27,8 +27,9 @@ export class OutOfOrderSequenceError extends Error {
 
 /** Sequences are int32 and wrap from 2^31 − 1 back to 0. */
 const SEQUENCE_SPACE = 2 ** 31;
+// lastOffsetDelta, not recordCount: compaction can remove records from a batch but keeps its range.
 const lastSequenceOf = (h: RecordBatchHeader): number =>
-  (h.baseSequence + h.recordCount - 1) % SEQUENCE_SPACE;
+  (h.baseSequence + h.lastOffsetDelta) % SEQUENCE_SPACE;
 const nextSequence = (s: number): number => (s + 1) % SEQUENCE_SPACE;
 
 /**

@@ -3,12 +3,17 @@ import { describe, expect, it } from 'vitest';
 import {
   BATCH_HEADER_SIZE,
   BatchField,
+  COMPACTED_ATTRIBUTE,
   Compression,
   CorruptRecordBatchError,
+  crc32,
   decodeRecordBatch,
   decodeRecordBatchSync,
+  encodeCompactedBatch,
   encodeRecordBatch,
   encodeRecordBatchSync,
+  isCompacted,
+  nextOffsetAfter,
   readBatchHeader,
   scanBatches,
   stampBatch,
@@ -221,5 +226,73 @@ describe('scanBatches', () => {
       [0, a.length, 0],
       [a.length, b.length, 1],
     ]);
+  });
+});
+
+describe('compacted batches', () => {
+  const source = async () => {
+    const batch = encodeRecordBatchSync(
+      [0, 1, 2, 3, 4].map((i) => ({
+        key: Buffer.from(`k${i % 2}`),
+        value: Buffer.from(`v${i}`),
+        timestamp: 1000 + i,
+      })),
+      { baseOffset: 100, leaderEpoch: 3, producerId: 7, producerEpoch: 1, baseSequence: 20 },
+    );
+    stampBatch(batch, 100, 3);
+    return decodeRecordBatch(batch);
+  };
+
+  it('keeps the offset range, epoch and producer fields with only the surviving records', async () => {
+    const { header, records } = await source();
+    const compacted = await encodeCompactedBatch([records[3]!, records[4]!], header);
+    const decoded = await decodeRecordBatch(compacted);
+    expect(isCompacted(decoded.header)).toBe(true);
+    expect(decoded.header).toMatchObject({
+      baseOffset: 100,
+      lastOffsetDelta: 4,
+      recordCount: 2,
+      leaderEpoch: 3,
+      producerId: 7,
+      producerEpoch: 1,
+      baseSequence: 20,
+      firstTimestamp: 1000,
+      maxTimestamp: 1004,
+    });
+    expect(nextOffsetAfter(decoded.header)).toBe(105);
+    expect(decoded.records.map((r) => [r.offset, r.timestamp, r.value?.toString()])).toEqual([
+      [103, 1003, 'v3'],
+      [104, 1004, 'v4'],
+    ]);
+  });
+
+  it('can hold no records at all, keeping the range for offsets and producer state', async () => {
+    const { header } = await source();
+    const empty = await encodeCompactedBatch([], header);
+    const decoded = decodeRecordBatchSync(empty);
+    expect([decoded.header.recordCount, decoded.header.lastOffsetDelta, decoded.records]).toEqual([0, 4, []]);
+  });
+
+  it('re-compresses gzip batches', async () => {
+    const batch = encodeRecordBatchSync(
+      [0, 1, 2].map((i) => ({ key: null, value: Buffer.from(`v${i}`.repeat(50)), timestamp: 5 })),
+      { compression: Compression.Gzip },
+    );
+    const { header, records } = await decodeRecordBatch(batch);
+    const decoded = await decodeRecordBatch(await encodeCompactedBatch([records[0]!, records[2]!], header));
+    expect(decoded.header.compression).toBe(Compression.Gzip);
+    expect(decoded.records.map((r) => r.offset)).toEqual([0, 2]);
+  });
+
+  it('rejects counts and deltas that only a compacted batch may have, unless it is marked compacted', async () => {
+    const { header, records } = await source();
+    const compacted = await encodeCompactedBatch([records[1]!], header);
+    expect(() => validateBatch(compacted)).not.toThrow();
+    // Clearing the attribute (and fixing the CRC) makes the same bytes an invalid ordinary batch.
+    const plain = Buffer.from(compacted);
+    plain.writeInt16BE(plain.readInt16BE(20) & ~COMPACTED_ATTRIBUTE, 20);
+    plain.writeUInt32BE(crc32(plain.subarray(20)), 16);
+    expect(() => validateBatch(plain)).toThrow(CorruptRecordBatchError);
+    await expect(encodeCompactedBatch([records[2]!, records[1]!], header)).rejects.toThrow(RangeError);
   });
 });

@@ -168,6 +168,8 @@ export class Broker {
     await broker.heartbeat.start();
     broker.replicas.startIsrChecks(config.replication.lagTimeMaxMs);
     broker.controller.start();
+    // Compaction only reads committed records, so it works up to each partition's high watermark.
+    logs.cleanableOffset = (topic, partition) => broker.replicas.get(topic, partition)?.highWatermark;
     logs.startRetention();
     logger.info({ port: broker.port, dataDir: config.dataDir }, 'broker started');
     return broker;

@@ -10,5 +10,7 @@ export function toLogConfig(config: TopicConfig): Partial<LogConfig> {
   if (config['flush.ms'] !== undefined) out.flushMs = config['flush.ms'];
   if (config['retention.ms'] !== undefined) out.retentionMs = config['retention.ms'];
   if (config['retention.bytes'] !== undefined) out.retentionBytes = config['retention.bytes'];
+  if (config['cleanup.policy'] !== undefined) out.cleanupPolicy = config['cleanup.policy'];
+  if (config['delete.retention.ms'] !== undefined) out.deleteRetentionMs = config['delete.retention.ms'];
   return out;
 }
