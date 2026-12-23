@@ -100,10 +100,12 @@ export class BrokerMetrics {
     });
     this.eventLoopLag = new Gauge({
       name: 'trib_event_loop_lag_seconds',
-      help: 'Mean event loop delay in seconds.',
+      help: 'Mean event loop delay in seconds since the previous scrape.',
       collect: function () {
         const mean = eventLoopDelay.mean;
         this.set(Number.isFinite(mean) ? mean / 1e9 : 0);
+        // A fresh window per scrape, so a stall shows up now and does not fade into a lifetime average.
+        eventLoopDelay.reset();
       },
       registers: [this.registry],
     });
