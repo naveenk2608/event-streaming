@@ -3,6 +3,8 @@ import {
   createTopicsResponseSchema,
   decodeJson,
   deleteTopicsResponseSchema,
+  describeGroupsResponseSchema,
+  type DescribedGroup,
   encodeJson,
   ErrorCode,
   listOffsetsResponseSchema,
@@ -155,6 +157,14 @@ export class AdminClient {
       if (!err.retriable || attempt >= 5) throw err;
       await this.cluster.refreshMetadata();
     }
+  }
+
+  /** Groups with their state, generation and members; every known group when `groupIds` is omitted. */
+  async describeGroups(groupIds?: string[]): Promise<DescribedGroup[]> {
+    const res = await this.toController(ApiKey.DescribeGroups, { groupIds: groupIds ?? null }, (b) =>
+      decodeJson(describeGroupsResponseSchema, b, 'DescribeGroups response'),
+    );
+    return res.groups;
   }
 
   /** Committed offsets of a group, from its coordinator. */

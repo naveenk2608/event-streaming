@@ -371,3 +371,32 @@ export const initProducerIdResponseSchema = z.object({
   producerEpoch: int.min(-1).default(-1),
 });
 export type InitProducerIdResponse = z.output<typeof initProducerIdResponseSchema>;
+
+// DescribeGroups (17): the coordinator lists groups with their state, generation and members (ADR 0008).
+
+export const describeGroupsRequestSchema = z.object({
+  /** null means every group the coordinator knows about or that has committed offsets. */
+  groupIds: z.array(z.string()).nullable().default(null),
+});
+export type DescribeGroupsRequest = z.input<typeof describeGroupsRequestSchema>;
+
+export const groupMemberDescriptionSchema = z.object({
+  memberId: z.string(),
+  clientId: z.string(),
+  assignment: groupAssignmentSchema,
+});
+
+export const groupDescriptionSchema = z.object({
+  groupId: z.string(),
+  /** Empty, PreparingRebalance or Stable. A group known only from committed offsets is Empty. */
+  state: z.string(),
+  generation: int,
+  members: z.array(groupMemberDescriptionSchema),
+});
+export type DescribedGroup = z.output<typeof groupDescriptionSchema>;
+
+export const describeGroupsResponseSchema = z.object({
+  errorCode,
+  groups: z.array(groupDescriptionSchema).default([]),
+});
+export type DescribeGroupsResponse = z.output<typeof describeGroupsResponseSchema>;

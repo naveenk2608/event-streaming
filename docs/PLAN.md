@@ -200,6 +200,7 @@ The connection reader collects incoming chunks in a list and cuts complete frame
 | 14 | AlterPartition | Leader → controller | Propose an ISR shrink or expand |
 | 15 | OffsetsForLeaderEpoch | Follower → leader | Where an epoch's offsets end, for safe truncation |
 | 16 | InitProducerId | Producer → controller | Get a producer id and epoch for idempotent writes |
+| 17 | DescribeGroups | AdminClient → coordinator | Groups with state, generation and members (ADR 0008) |
 
 | Code | Name | Retriable | Client does |
 | --- | --- | --- | --- |
@@ -429,11 +430,11 @@ trib bench produce --topic orders --records 1000000 --size 1024 --acks all
 
 ### Admin API
 
-The admin API is its own small Fastify service. It sends topic changes to the controller through AdminClient, reads metadata and offsets from PostgreSQL, and gets each partition's HW with ListOffsets.
+The admin API is its own small Fastify service. It sends topic changes to the controller through AdminClient, reads live metadata through Metadata, committed offsets through OffsetFetch and groups through DescribeGroups, and gets each partition's log start offset and HW with ListOffsets. From PostgreSQL it reads topic config and the registered brokers, so a broker that stopped shows as down rather than vanishing. It subscribes to `trib:events`, which the controller publishes after every metadata push, and sends each `/events` client a fresh snapshot on every event and every two seconds.
 
 | Method | Path | Returns |
 | --- | --- | --- |
-| GET | /brokers | Live brokers, the controller and its epoch |
+| GET | /brokers | Registered brokers with whether each is live, the controller and its epoch |
 | GET | /topics | Topics with partition count, replication factor and config |
 | POST | /topics | Creates a topic from `{name, partitions, replicationFactor, config}` |
 | DELETE | /topics/:name | Deletes a topic |
@@ -442,6 +443,7 @@ The admin API is its own small Fastify service. It sends topic changes to the co
 | GET | /groups | Groups with state, generation and members |
 | GET | /groups/:id/lag | Committed offset, HW and lag per partition |
 | GET | /events | Server-sent events stream of cluster changes |
+| GET | /metrics | Prometheus text with `trib_consumer_group_lag` |
 
 ### Dashboard
 

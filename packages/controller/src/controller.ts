@@ -386,6 +386,10 @@ export class Controller {
         ),
       ),
     );
+    // Tells admin API instances to push a refresh to dashboards (PLAN.md, "Redis keys").
+    void this.options.redis
+      .publish(this.options.keys.events, JSON.stringify({ type: 'metadata', controllerEpoch: this.epoch }))
+      .catch((err: unknown) => this.log.debug({ err }, 'cluster event publish failed'));
     return new Map(ids.map((id, i) => [id, codes[i] as number]));
   }
 

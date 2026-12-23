@@ -4,6 +4,8 @@ import {
   createTopicsRequestSchema,
   decodeFetchRequest,
   decodeJson,
+  describeGroupsRequestSchema,
+  type DescribeGroupsResponse,
   decodeProduceRequest,
   deleteTopicsRequestSchema,
   encodeFetchResponse,
@@ -74,6 +76,9 @@ export interface BrokerRuntime {
   leaveGroup(request: ReturnType<typeof leaveGroupRequestSchema.parse>): LeaveGroupResponse;
   offsetCommit(request: ReturnType<typeof offsetCommitRequestSchema.parse>): Promise<OffsetCommitResponse>;
   offsetFetch(request: ReturnType<typeof offsetFetchRequestSchema.parse>): Promise<OffsetFetchResponse>;
+  describeGroups(
+    request: ReturnType<typeof describeGroupsRequestSchema.parse>,
+  ): Promise<DescribeGroupsResponse>;
   updateMetadata(
     request: ReturnType<typeof updateMetadataRequestSchema.parse>,
   ): Promise<UpdateMetadataResponse>;
@@ -105,6 +110,8 @@ export function errorResponseBody(apiKey: number, errorCode: ErrorCode): FrameBo
       return encodeJson({ errorCode, results: [] });
     case ApiKey.OffsetFetch:
       return encodeJson({ errorCode, offsets: [] });
+    case ApiKey.DescribeGroups:
+      return encodeJson({ errorCode, groups: [] });
     case ApiKey.AlterPartition:
       return encodeJson({
         errorCode,
@@ -244,6 +251,12 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
         case ApiKey.OffsetFetch:
           return encodeJson(
             await rt.offsetFetch(decodeJson(offsetFetchRequestSchema, request.body, 'OffsetFetch request')),
+          );
+        case ApiKey.DescribeGroups:
+          return encodeJson(
+            await rt.describeGroups(
+              decodeJson(describeGroupsRequestSchema, request.body, 'DescribeGroups request'),
+            ),
           );
         case ApiKey.AlterPartition: {
           const req = decodeJson(alterPartitionRequestSchema, request.body, 'AlterPartition request');

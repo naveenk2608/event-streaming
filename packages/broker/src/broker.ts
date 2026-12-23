@@ -442,6 +442,9 @@ export class Broker {
       offsetFetch: (req) =>
         this.controller.coordinator?.fetchOffsets(req) ??
         Promise.resolve({ errorCode: ErrorCode.NOT_COORDINATOR, offsets: [] }),
+      describeGroups: (req) =>
+        this.controller.coordinator?.describeGroups(req.groupIds) ??
+        Promise.resolve({ errorCode: ErrorCode.NOT_COORDINATOR, groups: [] }),
     };
     const requestHandler = createRequestHandler(runtime);
     const handler: RequestHandler = async (request, connection) => {
