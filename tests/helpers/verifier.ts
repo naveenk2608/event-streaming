@@ -131,7 +131,12 @@ export class ChaosVerifier {
       const admin = new AdminClient(client);
       const ends = new Map<number, number>();
       for (let p = 0; p < this.options.partitions; p++) {
-        ends.set(p, await waitFor(() => admin.listOffset(this.options.topic, p, 'latest'), { timeoutMs }));
+        // Wrapped, because an empty partition's high watermark is 0, which waitFor would keep waiting on.
+        const { end } = await waitFor(
+          async () => ({ end: await admin.listOffset(this.options.topic, p, 'latest') }),
+          { timeoutMs },
+        );
+        ends.set(p, end);
       }
       const consumer = new Consumer(client, { autoOffsetReset: 'earliest', fetchMaxWaitMs: 100 });
       consumer.assign([...ends.keys()].map((partition) => ({ topic: this.options.topic, partition })));

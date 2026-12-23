@@ -22,10 +22,12 @@
     "test:dashboard": "playwright test",
     "demo:cluster": "docker compose -f docker/docker-compose.yml --profile cluster up -d --wait && npm run migrate",
     "demo:cluster:down": "docker compose -f docker/docker-compose.yml --profile cluster down -v",
+    "demo:failover": "tsx --conditions=source bench/failover-demo.ts",
     "migrate": "tsx --conditions=source packages/controller/src/bin/migrate.ts",
     "trib": "tsx --conditions=source packages/cli/src/bin/trib.ts",
     "broker": "tsx --conditions=source packages/broker/src/bin/broker.ts",
-    "bench": "tsx --conditions=source bench/producer-bench.ts"
+    "bench": "tsx --conditions=source bench/producer-bench.ts",
+    "bench:e2e": "tsx --conditions=source bench/e2e-bench.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -21,11 +21,17 @@ Open:
 - Admin API: http://127.0.0.1:8080/health
 - Broker metrics: http://127.0.0.1:9401/metrics, http://127.0.0.1:9402/metrics, http://127.0.0.1:9403/metrics
 
+The dashboard has four pages: the cluster overview, topic detail, consumer groups with lag, and a message browser. Stop a broker (`docker stop tributary-broker-2-1`) and it shows as down on the dashboard and in Grafana within seconds, with its partitions under-replicated; start it again and both clear.
+
 Stop and remove the demo stack:
 
 ```bash
 npm run demo:cluster:down
 ```
+
+## Failover demo
+
+`npm run demo:failover` kills a broker during a live `acks=all` load, restarts it, and has the chaos verifier check that nothing acknowledged was lost. It needs only PostgreSQL and Redis (`docker compose -f docker/docker-compose.yml up -d --wait postgres redis`). A recorded run is in [docs/demo/failover.md](./docs/demo/failover.md).
 
 ## Architecture
 
@@ -54,7 +60,11 @@ npm run test:integration
 npm run test:chaos
 npm run test:dashboard
 npm run bench
+npm run bench:e2e
+npm run demo:failover
 ```
+
+Benchmark baselines are in [bench/results.md](./bench/results.md) and [bench/e2e-results.md](./bench/e2e-results.md), and the profiling pass is in [docs/profiling.md](./docs/profiling.md).
 
 Create or inspect cluster state with the CLI:
 
