@@ -447,7 +447,7 @@ The admin API is its own small Fastify service. It sends topic changes to the co
 
 ### Dashboard
 
-The dashboard has four pages: cluster overview (brokers, controller, under-replicated and offline partitions), topic detail (partitions with leader and ISR, bytes in and out), consumer groups (members, assignment, lag over time) and a message browser. It updates live from `/events`, and Playwright tests cover each page.
+The dashboard has four pages: cluster overview (brokers, controller, under-replicated and offline partitions), topic detail (partitions with leader, ISR, log start offset and HW, and records in per second from how fast each HW moves), consumer groups (members, assignment, lag over time) and a message browser. Bytes in and out per topic are graphed in Grafana, which already scrapes the brokers. It updates live from `/events`, and Playwright tests cover each page. It calls the admin API under `/api`, which the Vite dev server and the nginx image proxy with the prefix removed.
 
 ### Metrics
 
