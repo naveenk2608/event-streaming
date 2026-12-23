@@ -185,12 +185,16 @@ export class Consumer {
       list.push(tp);
       byLeader.set(meta.leader, list);
     }
-    const results = await Promise.all(
+    // Each leader's fetch advances its own positions, so records from the leaders that answered are
+    // returned even when another leader is down; dropping them would skip them for good.
+    const results = await Promise.allSettled(
       [...byLeader].map(([leader, tps]) =>
         leader < 0 ? Promise.resolve([] as ConsumerRecord[]) : this.fetchFrom(leader, tps, maxWaitMs),
       ),
     );
-    return results.flat();
+    const failed = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed.length === results.length && failed[0]) throw failed[0].reason;
+    return results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
   }
 
   private async fetchFrom(

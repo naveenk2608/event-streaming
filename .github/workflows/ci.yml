@@ -40,7 +40,7 @@ jobs:
     name: Integration tests
     if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17-alpine
@@ -75,6 +75,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:integration
+      # The same suite with the controller on the Raft quorum (Phase 9, ADR 0006).
+      - run: npm run test:integration:raft
 
   compose:
     name: Docker Compose stack and migrations from scratch

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Redis } from 'ioredis';
@@ -20,8 +21,45 @@ export const FAST_CONTROLLER_TIMINGS: ControllerTimings = {
   requestTimeoutMs: 3_000,
 };
 
+/** Short Raft timings for tests (the defaults are 1 to 2 s elections and 200 ms heartbeats). */
+export const FAST_RAFT_TIMINGS = {
+  electionMinMs: 300,
+  electionMaxMs: 600,
+  heartbeatMs: 50,
+  rpcTimeoutMs: 500,
+  proposeTimeoutMs: 3_000,
+};
+
+export type ControllerMode = 'lease' | 'raft';
+
+/** The mode integration tests run in unless they ask for one: TRIB_TEST_CONTROLLER_MODE, else lease. */
+export const TEST_CONTROLLER_MODE: ControllerMode =
+  process.env.TRIB_TEST_CONTROLLER_MODE === 'raft' ? 'raft' : 'lease';
+
+/** Picks `count` distinct free ports, holding each open until all are picked so none repeats. */
+async function freePorts(count: number): Promise<number[]> {
+  const servers = await Promise.all(
+    Array.from(
+      { length: count },
+      () =>
+        new Promise<ReturnType<typeof createServer>>((resolve, reject) => {
+          const server = createServer();
+          server.once('error', reject);
+          server.listen(0, '127.0.0.1', () => resolve(server));
+        }),
+    ),
+  );
+  const ports = servers.map((s) => (s.address() as AddressInfo).port);
+  await Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))));
+  return ports;
+}
+
 export interface ClusterOptions {
   brokers?: number;
+  /** Lease (PostgreSQL and Redis) or the Raft controller quorum; defaults to TEST_CONTROLLER_MODE. */
+  controllerMode?: ControllerMode;
+  /** Raft mode: how many of the first brokers are controller voters. Default min(3, brokers). */
+  voters?: number;
   /** Defaults to FAST_CONTROLLER_TIMINGS; pass the real defaults to test them. */
   controller?: Partial<ControllerTimings>;
   heartbeatIntervalMs?: number;
@@ -36,41 +74,90 @@ export interface ClusterOptions {
 export const FAST_REPLICATION = { lagTimeMaxMs: 1_500, fetchMaxWaitMs: 200 };
 
 /**
- * A cluster of in-process brokers sharing a throwaway PostgreSQL database and a private Redis key prefix,
- * each on a random port with its own temporary data directory.
+ * A cluster of in-process brokers, each on a random port with its own temporary data directory. In lease
+ * mode they share a throwaway PostgreSQL database and a private Redis key prefix; in Raft mode they use
+ * neither, and the first brokers form the controller quorum on ports picked up front.
  */
 export class TestCluster {
   readonly brokers = new Map<number, Broker>();
   private readonly dataDirs = new Map<number, string>();
 
   private constructor(
-    readonly db: TestDatabase,
+    readonly mode: ControllerMode,
+    private readonly database: TestDatabase | undefined,
     readonly redisPrefix: string,
-    readonly redis: Redis,
+    private readonly redisClient: Redis | undefined,
     private readonly brokerConfig: BrokerConfigInput,
+    /** Raft mode: the fixed port of each voter. */
+    private readonly voterPorts: Map<number, number>,
   ) {}
 
+  /** The PostgreSQL database (lease mode only). */
+  get db(): TestDatabase {
+    if (!this.database) throw new Error('A Raft-mode cluster has no PostgreSQL database');
+    return this.database;
+  }
+
+  /** A Redis client (lease mode only). */
+  get redis(): Redis {
+    if (!this.redisClient) throw new Error('A Raft-mode cluster has no Redis');
+    return this.redisClient;
+  }
+
   static async start(options: ClusterOptions = {}): Promise<TestCluster> {
-    const db = await createTestDatabase();
-    const pool = new pg.Pool({ connectionString: db.url, max: 1 });
-    await runMigrations(pool);
-    await pool.end();
-    const redisPrefix = `trib-test-${randomBytes(5).toString('hex')}`;
-    const redis = new Redis(redisUrl, { maxRetriesPerRequest: 2 });
-    const cluster = new TestCluster(db, redisPrefix, redis, {
-      pgUrl: db.url,
-      redisUrl,
-      redisPrefix,
+    const mode = options.controllerMode ?? TEST_CONTROLLER_MODE;
+    const size = options.brokers ?? 3;
+    const common: BrokerConfigInput = {
       port: 0,
-      runMigrations: false,
       heartbeatIntervalMs: options.heartbeatIntervalMs ?? 300,
       heartbeatTtlMs: options.heartbeatTtlMs ?? 1_500,
       controller: { ...FAST_CONTROLLER_TIMINGS, ...options.controller },
       replication: { ...FAST_REPLICATION, ...options.replication },
-      ...options.brokerConfig,
-    });
+    };
+    const redisPrefix = `trib-test-${randomBytes(5).toString('hex')}`;
+    let cluster: TestCluster;
+    if (mode === 'raft') {
+      const ports = await freePorts(options.voters ?? Math.min(3, size));
+      const voterPorts = new Map(ports.map((port, i) => [i + 1, port]));
+      cluster = new TestCluster(
+        mode,
+        undefined,
+        redisPrefix,
+        undefined,
+        {
+          ...common,
+          controllerMode: 'raft',
+          controllerQuorumVoters: [...voterPorts].map(([id, port]) => `${id}@127.0.0.1:${port}`).join(','),
+          raft: FAST_RAFT_TIMINGS,
+          ...options.brokerConfig,
+        },
+        voterPorts,
+      );
+    } else {
+      const db = await createTestDatabase();
+      const pool = new pg.Pool({ connectionString: db.url, max: 1 });
+      await runMigrations(pool);
+      await pool.end();
+      const redis = new Redis(redisUrl, { maxRetriesPerRequest: 2 });
+      cluster = new TestCluster(
+        mode,
+        db,
+        redisPrefix,
+        redis,
+        {
+          ...common,
+          controllerMode: 'lease',
+          pgUrl: db.url,
+          redisUrl,
+          redisPrefix,
+          runMigrations: false,
+          ...options.brokerConfig,
+        },
+        new Map(),
+      );
+    }
     try {
-      for (let id = 1; id <= (options.brokers ?? 3); id++) await cluster.startBroker(id);
+      for (let id = 1; id <= size; id++) await cluster.startBroker(id);
       await cluster.waitForController();
     } catch (err) {
       await cluster.stop();
@@ -85,7 +172,14 @@ export class TestCluster {
       dataDir = await mkdtemp(join(tmpdir(), `trib-b${id}-`));
       this.dataDirs.set(id, dataDir);
     }
-    const broker = await Broker.start({ ...this.brokerConfig, ...extra, brokerId: id, dataDir });
+    const port = this.voterPorts.get(id);
+    const broker = await Broker.start({
+      ...this.brokerConfig,
+      ...(port === undefined ? {} : { port }),
+      ...extra,
+      brokerId: id,
+      dataDir,
+    });
     this.brokers.set(id, broker);
     return broker;
   }
@@ -170,14 +264,17 @@ export class TestCluster {
         // keep tearing down
       }
     }
-    let cursor = '0';
-    do {
-      const [next, keys] = await this.redis.scan(cursor, 'MATCH', `${this.redisPrefix}:*`, 'COUNT', 100);
-      cursor = next;
-      if (keys.length > 0) await this.redis.del(...keys);
-    } while (cursor !== '0');
-    await this.redis.quit();
-    await this.db.drop();
+    const redis = this.redisClient;
+    if (redis) {
+      let cursor = '0';
+      do {
+        const [next, keys] = await redis.scan(cursor, 'MATCH', `${this.redisPrefix}:*`, 'COUNT', 100);
+        cursor = next;
+        if (keys.length > 0) await redis.del(...keys);
+      } while (cursor !== '0');
+      await redis.quit();
+    }
+    await this.database?.drop();
     for (const dir of this.dataDirs.values()) await rm(dir, { recursive: true, force: true });
   }
 }

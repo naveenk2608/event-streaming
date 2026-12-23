@@ -32,6 +32,9 @@ x-broker-env: &broker-env
   TRIB_PG_URL: postgres://tributary:tributary@postgres:5432/tributary
   TRIB_REDIS_URL: redis://redis:6379
   TRIB_LOG_LEVEL: ${TRIB_LOG_LEVEL:-info}
+  # `lease` (PostgreSQL and Redis) or `raft` (the embedded controller quorum, ADR 0006).
+  TRIB_CONTROLLER_MODE: ${TRIB_CONTROLLER_MODE:-lease}
+  TRIB_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9091,2@127.0.0.1:9092,3@127.0.0.1:9093
   # Test only: lets chaos tests stop the controller at a known point (see brokerConfigSchema).
   TRIB_TEST_PAUSE_ACTION: ${TRIB_TEST_PAUSE_ACTION:-}
   TRIB_TEST_PAUSE_MS: ${TRIB_TEST_PAUSE_MS:-0}
@@ -130,6 +133,8 @@ services:
       TRIB_ADMIN_PORT: '8080'
       TRIB_PG_URL: postgres://tributary:tributary@postgres:5432/tributary
       TRIB_REDIS_URL: redis://redis:6379
+      # false in Raft mode: read everything through the brokers instead of PostgreSQL and Redis.
+      TRIB_ADMIN_USE_STORES: ${TRIB_ADMIN_USE_STORES:-true}
     depends_on:
       netns:
         condition: service_started

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '@tributary/common';
-import { GroupCoordinator, type MetadataStore } from '@tributary/controller';
+import { GroupCoordinator, type ControllerStore } from '@tributary/controller';
 import { ErrorCode, type JoinGroupResponse } from '@tributary/protocol';
 
 const SESSION_MS = 1_000;
@@ -9,7 +9,7 @@ const REBALANCE_MS = 2_000;
 /** Membership never touches the store, so these tests need no database. */
 function startCoordinator(): GroupCoordinator {
   const coordinator = new GroupCoordinator({
-    store: {} as MetadataStore,
+    store: {} as ControllerStore,
     logger: createLogger({ name: 'test', level: 'silent' }),
     partitionCount: (topic) => (topic === 'orders' ? 6 : undefined),
     controllerEpoch: () => 1,
@@ -139,7 +139,7 @@ describe('GroupCoordinator', () => {
   it('describes live groups and groups known only from committed offsets', async () => {
     const [a, b] = await stablePair();
     const withOffsets = new GroupCoordinator({
-      store: { listGroups: async () => ['billing', 'g'] } as unknown as MetadataStore,
+      store: { listGroups: async () => ['billing', 'g'] } as unknown as ControllerStore,
       logger: createLogger({ name: 'test', level: 'silent' }),
       partitionCount: () => undefined,
       controllerEpoch: () => 1,

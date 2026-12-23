@@ -204,6 +204,10 @@ The connection reader collects incoming chunks in a list and cuts complete frame
 | 15 | OffsetsForLeaderEpoch | Follower → leader | Where an epoch's offsets end, for safe truncation |
 | 16 | InitProducerId | Producer → controller | Get a producer id and epoch for idempotent writes |
 | 17 | DescribeGroups | AdminClient → coordinator | Groups with state, generation and members (ADR 0008) |
+| 18 | RaftVote | Controller voter → voter | Raft RequestVote and pre-vote (Raft mode, ADR 0006) |
+| 19 | RaftAppend | Quorum leader → voter | Raft AppendEntries: replicate and commit the metadata log |
+| 20 | RaftInstallSnapshot | Quorum leader → voter | Catch a lagging voter up from a snapshot |
+| 21 | BrokerHeartbeat | Broker → every voter | Liveness, address and incarnation; replaces the Redis heartbeat keys in Raft mode |
 
 | Code | Name | Retriable | Client does |
 | --- | --- | --- | --- |
@@ -232,6 +236,8 @@ A Fetch that cannot meet its `minBytes` right away waits in a purgatory keyed by
 One broker at a time is the controller: it holds a lease in Redis, makes every metadata write to PostgreSQL, and tells the other brokers which partitions they lead or follow. If it dies, another broker takes over within one 10-second lease period.
 
 Kafka solves this with its own built-in Raft quorum, and building one is a project in itself. The core plan borrows PostgreSQL for durable state and Redis for liveness instead, and keeps a Raft controller as the biggest stretch goal.
+
+Phase 9 adds that Raft controller as a second mode (`controllerMode=raft`, ADR 0006): the controller voters replicate every metadata change, committed offset and producer-id allocation through a Raft log, the quorum leader is the controller and its Raft term is the controller epoch, and brokers send heartbeats to the voters instead of Redis. The rest of this section describes the default lease mode.
 
 ### Liveness and election
 
@@ -580,6 +586,8 @@ After Phase 8 the core plan is done. The next two phases take the first two stre
 **Build.** Replace the PostgreSQL/Redis controller lease and metadata coordination with an embedded Raft controller quorum. Replicate controller commands, metadata snapshots and group metadata through the Raft log, then fence stale controllers and brokers by Raft term and log epoch.
 
 **Done when.** A three-node controller quorum elects a leader, replicates and commits controller commands, elects a replacement after leader loss, rejects writes from followers and stale terms, and retains the existing cluster, replication and consumer-group guarantees.
+
+**Status.** Done (ADR 0006). Brokers run on the quorum with `controllerMode=raft` and need neither PostgreSQL nor Redis; lease mode stays the default until the container chaos suite has run on the quorum.
 
 #### Phase 10: Log compaction
 

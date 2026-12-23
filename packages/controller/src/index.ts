@@ -13,9 +13,32 @@ export {
   type CoordinationConfig,
 } from './config.js';
 export {
+  leaseCoordination,
+  type ClusterMembership,
+  type ControllerCoordination,
+  type ControllerElection,
+  type ControllerStore,
+  type LeaseCoordinationOptions,
+} from './coordination.js';
+export {
+  MetadataImage,
+  type ApplyResult,
+  type MetadataCommand,
+  type MetadataOp,
+  type MetadataSnapshot,
+  type OffsetRecord,
+} from './metadata-image.js';
+export {
+  DEFAULT_RAFT_QUORUM_TIMINGS,
+  RaftCoordination,
+  type RaftCoordinationOptions,
+  type RaftQuorumTimings,
+} from './raft-coordination.js';
+export {
   Controller,
   DEFAULT_CONTROLLER_TIMINGS,
   NotControllerError,
+  TopicAlreadyExistsError,
   type BrokerTransport,
   type ControllerOptions,
   type ControllerTimings,
@@ -43,8 +66,15 @@ export { parseTopicConfig, topicConfigSchema, type TopicConfig } from './topic-c
 export {
   FileRaftStorage,
   MemoryRaftStorage,
+  NotLeaderError,
   RaftNode,
+  StaleTermError,
   type AppendEntriesRequest,
+  type InstallSnapshotRequest,
+  type InstallSnapshotResponse,
+  type ProposeOptions,
+  type ProposeResult,
+  type RaftSnapshot,
   type AppendEntriesResponse,
   type RaftHardState,
   type RaftLogEntry,
