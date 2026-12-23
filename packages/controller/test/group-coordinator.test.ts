@@ -135,4 +135,28 @@ describe('GroupCoordinator', () => {
       ErrorCode.NOT_COORDINATOR,
     );
   });
+
+  it('describes live groups and groups known only from committed offsets', async () => {
+    const [a, b] = await stablePair();
+    const withOffsets = new GroupCoordinator({
+      store: { listGroups: async () => ['billing', 'g'] } as unknown as MetadataStore,
+      logger: createLogger({ name: 'test', level: 'silent' }),
+      partitionCount: () => undefined,
+      controllerEpoch: () => 1,
+    });
+    expect((await withOffsets.describeGroups(null)).groups).toEqual([
+      { groupId: 'billing', state: 'Empty', generation: 0, members: [] },
+      { groupId: 'g', state: 'Empty', generation: 0, members: [] },
+    ]);
+    withOffsets.stop();
+    expect((await withOffsets.describeGroups(null)).errorCode).toBe(ErrorCode.NOT_COORDINATOR);
+
+    const [g] = (await coordinator.describeGroups(['g'])).groups;
+    expect(g?.state).toBe('Stable');
+    expect(g?.generation).toBe(1);
+    expect(g?.members.map((m) => m.memberId).sort()).toEqual([a.memberId, b.memberId].sort());
+    expect(g?.members.flatMap((m) => m.assignment.flatMap((x) => x.partitions)).sort()).toEqual([
+      0, 1, 2, 3, 4, 5,
+    ]);
+  });
 });

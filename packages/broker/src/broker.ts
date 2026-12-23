@@ -76,12 +76,20 @@ export class Broker {
     this.replicas = new ReplicaManager(config.brokerId, this.metadata, logger);
     this.metrics = new BrokerMetrics(
       () => {
-        const partitions = this.metadata.topics().flatMap((topic) => topic.partitions);
+        // Each partition is counted once across the cluster, so dashboards can sum over brokers:
+        // under-replicated partitions by their leader, offline ones by the active controller.
+        const led = this.replicas.all().filter((partition) => partition.isLeader);
+        const offline = this.controller.isActive
+          ? this.metadata
+              .topics()
+              .flatMap((topic) => topic.partitions)
+              .filter((partition) => partition.leader < 0).length
+          : 0;
         return {
-          underReplicatedPartitions: partitions.filter(
-            (partition) => partition.isr.length < partition.replicas.length,
+          underReplicatedPartitions: led.filter(
+            (partition) => partition.currentState.isr.length < partition.currentState.replicas.length,
           ).length,
-          offlinePartitions: partitions.filter((partition) => partition.leader < 0).length,
+          offlinePartitions: offline,
           fetchPurgatorySize: this.replicas.fetchPurgatory.size,
           producePurgatorySize: this.replicas.producePurgatory.size,
         };
@@ -160,6 +168,8 @@ export class Broker {
     await broker.heartbeat.start();
     broker.replicas.startIsrChecks(config.replication.lagTimeMaxMs);
     broker.controller.start();
+    // Compaction only reads committed records, so it works up to each partition's high watermark.
+    logs.cleanableOffset = (topic, partition) => broker.replicas.get(topic, partition)?.highWatermark;
     logs.startRetention();
     logger.info({ port: broker.port, dataDir: config.dataDir }, 'broker started');
     return broker;
@@ -261,7 +271,8 @@ export class Broker {
           existing.log.updateConfig(toLogConfig(config));
           existing.setMinInsyncReplicas(minInsync);
           existing.updateState(state);
-          this.metrics.recordIsrChange(previousIsr, p.isr);
+          // ISR changes are counted on the leader only, so the counters do not repeat per replica.
+          if (p.leader === this.brokerId) this.metrics.recordIsrChange(previousIsr, p.isr);
         } else {
           const log = await this.logs.getOrCreate(p.topic, p.partition, toLogConfig(config));
           partition = new Partition(p.topic, p.partition, log, this.brokerId, state, {
@@ -433,6 +444,9 @@ export class Broker {
       offsetFetch: (req) =>
         this.controller.coordinator?.fetchOffsets(req) ??
         Promise.resolve({ errorCode: ErrorCode.NOT_COORDINATOR, offsets: [] }),
+      describeGroups: (req) =>
+        this.controller.coordinator?.describeGroups(req.groupIds) ??
+        Promise.resolve({ errorCode: ErrorCode.NOT_COORDINATOR, groups: [] }),
     };
     const requestHandler = createRequestHandler(runtime);
     const handler: RequestHandler = async (request, connection) => {

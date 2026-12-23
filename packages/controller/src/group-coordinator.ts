@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Logger } from '@tributary/common';
 import {
   ErrorCode,
+  type DescribeGroupsResponse,
   type GroupAssignment,
   type HeartbeatResponse,
   type JoinGroupResponse,
@@ -327,6 +328,22 @@ export class GroupCoordinator {
         partition: o.partition,
         errorCode: ErrorCode.NONE,
       })),
+    };
+  }
+
+  /**
+   * DescribeGroups: every requested group (or every known group) with its state, generation and members.
+   * Groups that exist only as committed offsets, for example after a coordinator failover, are Empty.
+   */
+  async describeGroups(groupIds: string[] | null): Promise<DescribeGroupsResponse> {
+    if (this.stopped) return { errorCode: ErrorCode.NOT_COORDINATOR, groups: [] };
+    const ids =
+      groupIds ?? [...new Set([...this.groups.keys(), ...(await this.options.store.listGroups())])].sort();
+    return {
+      errorCode: ErrorCode.NONE,
+      groups: ids.map(
+        (groupId) => this.describe(groupId) ?? { groupId, state: 'Empty', generation: 0, members: [] },
+      ),
     };
   }
 

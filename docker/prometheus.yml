@@ -9,3 +9,9 @@ scrape_configs:
           - 127.0.0.1:9401
           - 127.0.0.1:9402
           - 127.0.0.1:9403
+  # Consumer group lag (trib_consumer_group_lag), exported by the admin API.
+  - job_name: tributary-admin
+    scrape_interval: 5s
+    static_configs:
+      - targets:
+          - 127.0.0.1:8080

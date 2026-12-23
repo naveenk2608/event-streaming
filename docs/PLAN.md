@@ -83,7 +83,6 @@ Everything is TypeScript in one npm-workspaces monorepo, with PostgreSQL and Red
 
 ```
 tributary/
-├── CLAUDE.md              # conventions Claude Code reads every session
 ├── docs/
 │   ├── PLAN.md            # this document, exported as Markdown
 │   ├── PROGRESS.md        # phase checklist, updated at the end of each session
@@ -128,17 +127,17 @@ The leader stores each batch exactly as the producer sent it, after validating i
 | batchLength | int32 | Bytes that follow this field |
 | leaderEpoch | int32 | Stamped by the leader; outside the CRC so stamping stays cheap |
 | crc | uint32 | CRC-32 of every byte after this field |
-| attributes | int16 | Bits 0–2 hold compression (0 none, 1 gzip); other bits reserved |
-| lastOffsetDelta | int32 | recordCount − 1 |
+| attributes | int16 | Bits 0–2 hold compression (0 none, 1 gzip); bit 3 marks a batch rewritten by log compaction (ADR 0007); other bits reserved |
+| lastOffsetDelta | int32 | recordCount − 1; in a compacted batch it keeps the original value, so it can be larger |
 | firstTimestamp | int64 | Unix milliseconds of the first record |
 | maxTimestamp | int64 | Largest record timestamp in the batch |
 | producerId | int64 | −1 unless the producer is idempotent |
 | producerEpoch | int16 | −1 unless the producer is idempotent |
 | baseSequence | int32 | −1 unless the producer is idempotent |
-| recordCount | int32 | Records in the batch |
+| recordCount | int32 | Records in the batch; at least 1, or 0 in a compacted batch |
 | records | bytes | The records, compressed as one block when compression is on |
 
-Each record is: length, attributes (int8, unused), timestampDelta, offsetDelta, keyLength (−1 means null), key, valueLength, value, headerCount, then each header as key length, key, value length, value. Every length and delta is a zig-zag varint, as in Protocol Buffers.
+Each record is: length, attributes (int8, unused), timestampDelta, offsetDelta, keyLength (−1 means null), key, valueLength, value, headerCount, then each header as key length, key, value length, value. Every length and delta is a zig-zag varint, as in Protocol Buffers. A record's offsetDelta equals its position in the batch, except in a compacted batch, where deltas only have to rise and stay within lastOffsetDelta. Producers may not send compacted batches; the leader rejects them as `CORRUPT_MESSAGE`.
 
 ### Append and read paths
 
@@ -154,6 +153,8 @@ On a single machine, durability comes from `flush.ms`: fsync the active segment 
 
 A background task deletes closed segments whose newest timestamp is older than `retention.ms`, or the oldest ones while the partition is over `retention.bytes`. It never deletes the active segment. Deleting moves the log start offset forward, and fetches below it get `OFFSET_OUT_OF_RANGE`.
 
+On a topic with `cleanup.policy=compact`, the same task compacts instead (Phase 10, ADR 0007). Each replica compacts its own log, and only closed segments wholly below the partition's HW, so nothing uncommitted decides what survives. It keeps the newest record per key, every null-key record, and tombstones until `delete.retention.ms` has passed. Offsets never change: a batch that loses records is rewritten with its offset range intact, and a run of batches that lose everything becomes one empty batch covering their range, so a follower's copy of a compacted log continues offset for offset. A producer's newest batch keeps a batch of its own, possibly empty, so the idempotent producer still recognises a resend. The rewrite goes to a temporary file that replaces the segment in one rename.
+
 Without a clean-shutdown marker, startup scans each partition's active segment batch by batch, checking lengths and CRCs; closed segments were fsynced when they rolled, so they are skipped. The broker truncates the file at the first torn or corrupt batch, rebuilds the index from the scan, and sets the LEO from the last valid batch.
 
 | Setting | Default | Meaning |
@@ -164,7 +165,9 @@ Without a clean-shutdown marker, startup scans each partition's active segment b
 | flush.ms | 1000 | fsync interval for the active segment; 0 means every append |
 | retention.ms | 7 days | Delete closed segments older than this |
 | retention.bytes | −1 (off) | Size cap per partition |
-| retention.check.interval.ms | 300000 (5 minutes) | How often the retention task runs |
+| retention.check.interval.ms | 300000 (5 minutes) | How often the retention and compaction task runs |
+| cleanup.policy | delete | `delete` (retention as above), `compact` (log compaction only) or `compact,delete` (both) |
+| delete.retention.ms | 86400000 (1 day) | How long compaction keeps a tombstone, measured from its record timestamp |
 
 ## Wire protocol
 
@@ -200,6 +203,7 @@ The connection reader collects incoming chunks in a list and cuts complete frame
 | 14 | AlterPartition | Leader → controller | Propose an ISR shrink or expand |
 | 15 | OffsetsForLeaderEpoch | Follower → leader | Where an epoch's offsets end, for safe truncation |
 | 16 | InitProducerId | Producer → controller | Get a producer id and epoch for idempotent writes |
+| 17 | DescribeGroups | AdminClient → coordinator | Groups with state, generation and members (ADR 0008) |
 
 | Code | Name | Retriable | Client does |
 | --- | --- | --- | --- |
@@ -429,11 +433,11 @@ trib bench produce --topic orders --records 1000000 --size 1024 --acks all
 
 ### Admin API
 
-The admin API is its own small Fastify service. It sends topic changes to the controller through AdminClient, reads metadata and offsets from PostgreSQL, and gets each partition's HW with ListOffsets.
+The admin API is its own small Fastify service. It sends topic changes to the controller through AdminClient, reads live metadata through Metadata, committed offsets through OffsetFetch and groups through DescribeGroups, and gets each partition's log start offset and HW with ListOffsets. From PostgreSQL it reads topic config and the registered brokers, so a broker that stopped shows as down rather than vanishing. It subscribes to `trib:events`, which the controller publishes after every metadata push, and sends each `/events` client a fresh snapshot on every event and every two seconds.
 
 | Method | Path | Returns |
 | --- | --- | --- |
-| GET | /brokers | Live brokers, the controller and its epoch |
+| GET | /brokers | Registered brokers with whether each is live, the controller and its epoch |
 | GET | /topics | Topics with partition count, replication factor and config |
 | POST | /topics | Creates a topic from `{name, partitions, replicationFactor, config}` |
 | DELETE | /topics/:name | Deletes a topic |
@@ -442,10 +446,11 @@ The admin API is its own small Fastify service. It sends topic changes to the co
 | GET | /groups | Groups with state, generation and members |
 | GET | /groups/:id/lag | Committed offset, HW and lag per partition |
 | GET | /events | Server-sent events stream of cluster changes |
+| GET | /metrics | Prometheus text with `trib_consumer_group_lag` |
 
 ### Dashboard
 
-The dashboard has four pages: cluster overview (brokers, controller, under-replicated and offline partitions), topic detail (partitions with leader and ISR, bytes in and out), consumer groups (members, assignment, lag over time) and a message browser. It updates live from `/events`, and Playwright tests cover each page.
+The dashboard has four pages: cluster overview (brokers, controller, under-replicated and offline partitions), topic detail (partitions with leader, ISR, log start offset and HW, and records in per second from how fast each HW moves), consumer groups (members, assignment, lag over time) and a message browser. Bytes in and out per topic are graphed in Grafana, which already scrapes the brokers. It updates live from `/events`, and Playwright tests cover each page. It calls the admin API under `/api`, which the Vite dev server and the nginx image proxy with the prefix removed.
 
 ### Metrics
 
@@ -514,7 +519,7 @@ If one track stalls, switch to another: Phases 4, 5 and 7 do not wait on each ot
 
 ### Phase 0: Foundations
 
-**Build.** The npm-workspaces monorepo with the packages from the layout above, strict TypeScript, ESLint and Prettier, Vitest, the GitHub Actions workflow, and Docker Compose with PostgreSQL and Redis. Add the shared pino logger, the zod config loader, plain SQL migration files with a small runner script, `CLAUDE.md`, `docs/PLAN.md` and `docs/PROGRESS.md`.
+**Build.** The npm-workspaces monorepo with the packages from the layout above, strict TypeScript, ESLint and Prettier, Vitest, the GitHub Actions workflow, and Docker Compose with PostgreSQL and Redis. Add the shared pino logger, the zod config loader, plain SQL migration files with a small runner script, `docs/PLAN.md` and `docs/PROGRESS.md`.
 
 **Done when.** `npm test` passes locally and in CI, `docker compose up` starts both databases, and the migration runner creates the schema from scratch.
 
@@ -566,64 +571,21 @@ If one track stalls, switch to another: Phases 4, 5 and 7 do not wait on each ot
 
 **Done when.** CI is green, the chaos suite passes on repeated seeded runs, and someone new can start a 3-broker cluster from the README with one command.
 
-## Developing it with Claude Code
+### Phases 9 and 10: stretch goals
 
-Work one phase at a time in a few focused sessions, and let each phase's "Done when" checks decide when it is finished. Claude Code reads `CLAUDE.md` at the start of every session, so the file below keeps sessions consistent without re-explaining the project.
+After Phase 8 the core plan is done. The next two phases take the first two stretch goals from the table under "Stretch goals and known pitfalls", in this order.
 
-### Setup
+#### Phase 9: Raft controller quorum
 
-Create the repository, export this doc as Markdown into `docs/PLAN.md`, and add the `CLAUDE.md` below at the root. Create `docs/PROGRESS.md` as a checklist with one line per phase, then commit all three before the first session.
+**Build.** Replace the PostgreSQL/Redis controller lease and metadata coordination with an embedded Raft controller quorum. Replicate controller commands, metadata snapshots and group metadata through the Raft log, then fence stale controllers and brokers by Raft term and log epoch.
 
-### Session rhythm
+**Done when.** A three-node controller quorum elects a leader, replicates and commits controller commands, elects a replacement after leader loss, rejects writes from followers and stale terms, and retains the existing cluster, replication and consumer-group guarantees.
 
-Open each session by pointing Claude Code at the current phase in `docs/PLAN.md` and asking for a plan before any code. Review the plan, then have it write the tests first and implement until they pass. Close the session by running the full suite, ticking off `docs/PROGRESS.md`, and committing on the phase branch.
+#### Phase 10: Log compaction
 
-Keep each session to one component, such as "segment append and roll" rather than "the storage engine". When you change a design decision, ask Claude Code to record it as a short ADR in `docs/decisions/` and update `docs/PLAN.md`, so later sessions follow the new choice. Read every diff to the record batch format, frame layout and schema closely, because those are the hardest things to change later.
+**Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and turn it on per topic through the existing topic configuration (`cleanup.policy=compact`, `delete.retention.ms`).
 
-When a test fails only some of the time, ask for a reproduction with a fixed seed before any fix. Distributed bugs fixed without a reproduction usually come back.
-
-### CLAUDE.md
-
-```markdown
-# Tributary
-
-A Kafka-style distributed event streaming platform, written from scratch in TypeScript.
-Design: docs/PLAN.md. Progress: docs/PROGRESS.md. Decisions: docs/decisions/.
-
-## Stack
-- Node.js LTS, TypeScript strict mode, ES modules, npm workspaces (packages/*)
-- Brokers speak a custom binary protocol over TCP (node:net); the admin API is Fastify
-- PostgreSQL holds cluster metadata and consumer offsets; Redis holds the controller lease and heartbeats
-- Vitest and fast-check for tests, Playwright for the dashboard, Docker Compose for local clusters
-
-## Commands
-- npm run build / npm run typecheck / npm run lint
-- npm test (unit) / npm run test:integration / npm run test:chaos
-- docker compose -f docker/docker-compose.yml up -d
-
-## Rules
-- Work only on the current phase in docs/PROGRESS.md; do not start later phases.
-- Every change comes with tests; a phase is done only when its "Done when" checks pass.
-- Never change the record batch format, frame layout, error codes or schema without updating docs/PLAN.md and adding an ADR.
-- Every fenced request carries its epoch (controller, leader, partition, generation); never skip an epoch check.
-- Never block the event loop: no sync fs calls in request paths, and chunk long loops.
-- Use the shared pino logger and zod config loader; no console.log in packages.
-- Tests use random ports and temp directories, clean up after themselves, and never use fixed sleeps (use waitFor).
-```
-
-### Opening prompts per phase
-
-| Phase | First prompt for the phase |
-| --- | --- |
-| 0 | Read docs/PLAN.md. Plan Phase 0: the npm-workspaces monorepo with the packages in the layout, strict TypeScript, ESLint, Prettier, Vitest, the CI workflow, Docker Compose with PostgreSQL and Redis, and the migration runner. Show me the plan before writing code. |
-| 1 | Start Phase 1 with the record batch codec in packages/protocol, following the format table in docs/PLAN.md exactly. Write round-trip and fast-check tests first. |
-| 2 | Build the frame codec in packages/protocol, then a single-broker TCP server for Produce, Fetch, ListOffsets, Metadata and CreateTopics, including the fetch purgatory and socket backpressure. |
-| 3 | Add the controller: Redis lease with compare-and-set renewal, controller epoch in PostgreSQL, replica assignment, LeaderAndIsr and UpdateMetadata. Write the paused-controller fencing test first. |
-| 4 | Build the chaos verifier first, then replication: replica fetchers, ISR and HW, the acks=all purgatory, AlterPartition, leader election and HW truncation. Leader-epoch truncation comes last. |
-| 5 | Implement consumer groups with server-side range and round-robin assignors, generations, session timeouts and offsets in PostgreSQL, following the Consumer groups section. |
-| 6 | Record a produce benchmark baseline, then add batching, gzip, retries and the idempotent producer, and compare against the baseline. |
-| 7 | Add prom-client metrics to the brokers, then the Fastify admin API with SSE, the Vite dashboard and the Grafana dashboard. |
-| 8 | Run the full chaos suite with Toxiproxy, profile the hot paths, record benchmark baselines and write the README quick start. |
+**Done when.** Compaction tests prove that only the latest value per key survives, old tombstones expire, null-key records remain readable, and active segments are never rewritten.
 
 ## Stretch goals and known pitfalls
 
@@ -642,18 +604,6 @@ Once Phase 8 is done, pick stretch goals by what you want to learn next; the fir
 | Schema registry | JSON Schema per topic with compatibility checks on produce |
 | TLS, authentication and ACLs | Encrypted connections and per-topic permissions |
 | Smarter placement | Rack-aware replicas, preferred-leader rebalancing and controlled shutdown |
-
-### Phase 10: Log compaction
-
-**Build.** Keep the latest value per keyed record in closed segments, remove older copies and tombstones after the delete-retention period, preserve offsets and null-key records, and expose compaction progress through the existing topic configuration.
-
-**Done when.** Compaction tests prove that only the latest value per key survives, old tombstones expire, null-key records remain readable, and active segments are never rewritten.
-
-### Phase 9: Raft controller quorum
-
-**Build.** Replace the PostgreSQL/Redis controller lease and metadata coordination with an embedded Raft controller quorum. Replicate controller commands, metadata snapshots and group metadata through the Raft log, then fence stale controllers and brokers by Raft term and log epoch.
-
-**Done when.** A three-node controller quorum elects a leader, replicates and commits controller commands, elects a replacement after leader loss, rejects writes from followers and stale terms, and retains the existing cluster, replication and consumer-group guarantees.
 
 **Split brain from leases.** A controller that pauses past its lease (a GC pause, a sleeping laptop) can wake up still believing it leads. The monotonic-clock check stops most of that and the epochs reject what slips through, so prove it with a pause test (`docker pause`, ADR 0003) rather than trusting it.
 

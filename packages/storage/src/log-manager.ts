@@ -126,7 +126,13 @@ export class LogManager {
     }
   }
 
-  /** Runs retention on every partition once. */
+  /**
+   * Where compaction may work up to, per partition: the broker sets this to the high watermark, so only
+   * committed records decide which values survive. Without it, compaction never runs.
+   */
+  cleanableOffset: ((topic: string, partition: number) => number | undefined) | undefined;
+
+  /** Runs retention, and compaction on compacted topics, on every partition once. */
   async runRetention(): Promise<number> {
     if (this.retentionRunning) return 0;
     this.retentionRunning = true;
@@ -137,6 +143,16 @@ export class LogManager {
           deleted += await log.deleteRetainedSegments();
         } catch (err) {
           this.logger?.error({ err, topic, partition }, 'retention failed');
+        }
+        const cleanable = log.currentConfig.cleanupPolicy.startsWith('compact')
+          ? this.cleanableOffset?.(topic, partition)
+          : undefined;
+        if (cleanable !== undefined) {
+          try {
+            await log.compact(cleanable);
+          } catch (err) {
+            this.logger?.error({ err, topic, partition }, 'compaction failed');
+          }
         }
       }
     } finally {

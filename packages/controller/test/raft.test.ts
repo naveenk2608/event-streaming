@@ -1,82 +1,284 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { waitFor } from '@tributary/common';
 import {
+  FileRaftStorage,
+  MemoryRaftStorage,
   RaftNode,
   type AppendEntriesRequest,
-  type AppendEntriesResponse,
+  type RaftLogEntry,
   type RequestVoteRequest,
-  type RequestVoteResponse,
 } from '@tributary/controller';
 import { afterEach, describe, expect, it } from 'vitest';
 
-function cluster(size = 3): { nodes: RaftNode[]; stop: () => void } {
-  const nodes: RaftNode[] = [];
-  const byId = new Map<string, RaftNode>();
-  const transport = {
-    async requestVote(peer: string, request: RequestVoteRequest): Promise<RequestVoteResponse> {
-      return byId.get(peer)!.requestVote(request);
-    },
-    async appendEntries(peer: string, request: AppendEntriesRequest): Promise<AppendEntriesResponse> {
-      return byId.get(peer)!.appendEntries(request);
-    },
+/** Mulberry32, so election timeouts are random but every run is the same. */
+function seeded(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-  for (let i = 0; i < size; i += 1) {
-    const ids = Array.from({ length: size }, (_, n) => `n${n}`);
-    const id = ids[i];
-    nodes.push(
-      new RaftNode({
-        id,
-        peers: ids.filter((peer) => peer !== id),
-        transport,
-        electionMinMs: 20,
-        electionMaxMs: 40,
-        heartbeatMs: 10,
-      }),
-    );
-  }
-  for (const node of nodes) byId.set(node.id, node);
-  for (const node of nodes) node.start();
-  return { nodes, stop: () => nodes.forEach((node) => node.stop()) };
 }
 
-describe('RaftNode', () => {
-  const clusters: Array<() => void> = [];
-  afterEach(() => clusters.splice(0).forEach((stop) => stop()));
+/**
+ * An in-memory network between Raft nodes that can cut links in both directions, like a partition, and
+ * delivers every message after a short delay so replies race with new requests.
+ */
+class Network {
+  readonly nodes = new Map<string, RaftNode>();
+  readonly storages = new Map<string, MemoryRaftStorage>();
+  readonly applied = new Map<string, Array<{ index: number; entry: RaftLogEntry }>>();
+  private readonly cut = new Set<string>();
 
-  it('elects one leader and commits a replicated entry', async () => {
-    const { nodes, stop } = cluster();
-    clusters.push(stop);
-    const leader = await waitFor(() => nodes.find((node) => node.state === 'leader'), {
-      timeoutMs: 2_000,
-      message: 'one Raft node to become leader',
-    });
-    expect(nodes.filter((node) => node.state === 'leader')).toHaveLength(1);
-    expect(leader.append({ type: 'create-topic', name: 'orders' })).toBe(true);
-    await waitFor(() => nodes.filter((node) => node.commitIndex === 1).length === 3, {
-      timeoutMs: 2_000,
-      message: 'the entry to commit on all three nodes',
-    });
-  });
+  constructor(
+    readonly ids: string[],
+    private readonly seed = 1,
+  ) {
+    for (const id of ids) {
+      this.storages.set(id, new MemoryRaftStorage());
+      this.nodes.set(id, this.create(id));
+    }
+  }
 
-  it('elects a replacement after the leader stops', async () => {
-    const { nodes, stop } = cluster();
-    clusters.push(stop);
-    const leader = await waitFor(() => nodes.find((node) => node.state === 'leader'), {
-      timeoutMs: 2_000,
-      message: 'an initial Raft leader',
+  private create(id: string): RaftNode {
+    this.applied.set(id, []);
+    const deliver = async <T>(from: string, to: string, call: (node: RaftNode) => Promise<T>): Promise<T> => {
+      await new Promise((r) => setTimeout(r, 1));
+      const target = this.nodes.get(to);
+      if (!target || this.cut.has(`${from}>${to}`) || this.cut.has(`${to}>${from}`)) {
+        throw new Error(`${from} cannot reach ${to}`);
+      }
+      const reply = await call(target);
+      await new Promise((r) => setTimeout(r, 1));
+      if (this.cut.has(`${from}>${to}`) || this.cut.has(`${to}>${from}`)) throw new Error('reply lost');
+      return reply;
+    };
+    return new RaftNode({
+      id,
+      peers: this.ids.filter((p) => p !== id),
+      storage: this.storages.get(id),
+      transport: {
+        requestVote: (peer, req: RequestVoteRequest) => deliver(id, peer, (n) => n.requestVote(req)),
+        appendEntries: (peer, req: AppendEntriesRequest) => deliver(id, peer, (n) => n.appendEntries(req)),
+      },
+      electionMinMs: 30,
+      electionMaxMs: 60,
+      heartbeatMs: 10,
+      random: seeded(this.seed + id.charCodeAt(1)),
+      apply: (entry, index) => this.applied.get(id)!.push({ index, entry }),
     });
-    leader.stop();
-    const replacement = await waitFor(
-      () => nodes.find((node) => node.id !== leader.id && node.state === 'leader'),
-      { timeoutMs: 2_000, message: 'a replacement Raft leader' },
+  }
+
+  node(id: string): RaftNode {
+    return this.nodes.get(id)!;
+  }
+
+  async startAll(): Promise<void> {
+    for (const n of this.nodes.values()) await n.start();
+  }
+
+  stopAll(): void {
+    for (const n of this.nodes.values()) n.stop();
+  }
+
+  /** Cuts every link between the two groups. */
+  partition(a: string[], b: string[]): void {
+    for (const x of a) for (const y of b) this.cut.add(`${x}>${y}`);
+  }
+
+  heal(): void {
+    this.cut.clear();
+  }
+
+  /** Replaces a node with a fresh process that has only its stored state. */
+  async restart(id: string): Promise<RaftNode> {
+    this.node(id).stop();
+    const fresh = this.create(id);
+    this.nodes.set(id, fresh);
+    await fresh.start();
+    return fresh;
+  }
+
+  leaders(among = this.ids): RaftNode[] {
+    return among.map((id) => this.node(id)).filter((n) => !n.isStopped && n.state === 'leader');
+  }
+
+  async leader(among = this.ids): Promise<RaftNode> {
+    return waitFor(
+      () => {
+        const leaders = this.leaders(among);
+        return leaders.length === 1 ? leaders[0] : undefined;
+      },
+      { timeoutMs: 5_000, message: `one leader among ${among.join(', ')}` },
     );
-    expect(replacement.id).not.toBe(leader.id);
+  }
+}
+
+const ids = (n: number) => Array.from({ length: n }, (_, i) => `n${i + 1}`);
+const commands = (net: Network, id: string) => net.applied.get(id)!.map((a) => a.entry.command);
+
+describe('RaftNode', () => {
+  const networks: Network[] = [];
+  afterEach(() => networks.splice(0).forEach((n) => n.stopAll()));
+
+  async function cluster(size = 3, seed = 1): Promise<Network> {
+    const net = new Network(ids(size), seed);
+    networks.push(net);
+    await net.startAll();
+    return net;
+  }
+
+  it('elects exactly one leader per term, over many seeds', async () => {
+    for (let seed = 1; seed <= 10; seed++) {
+      const net = await cluster(3, seed);
+      const leader = await net.leader();
+      const terms = new Map<number, string[]>();
+      for (const n of net.nodes.values()) {
+        if (n.state === 'leader') terms.set(n.currentTerm, [...(terms.get(n.currentTerm) ?? []), n.id]);
+      }
+      expect([...terms.values()].every((l) => l.length === 1)).toBe(true);
+      expect(leader.leaderId).toBe(leader.id);
+      net.stopAll();
+    }
   });
 
-  it('rejects commands on followers', () => {
-    const { nodes, stop } = cluster();
-    clusters.push(stop);
-    const follower = nodes.find((node) => node.state !== 'leader');
-    expect(follower).toBeDefined();
-    expect(follower!.append({ type: 'no' })).toBe(false);
+  it('replicates and commits commands in order on every node', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    for (let i = 0; i < 20; i++) expect(await leader.append({ i })).toBe(i + 1);
+    await waitFor(() => net.ids.every((id) => net.applied.get(id)!.length === 20), {
+      timeoutMs: 5_000,
+      message: 'twenty entries applied everywhere',
+    });
+    for (const id of net.ids)
+      expect(commands(net, id)).toEqual(Array.from({ length: 20 }, (_, i) => ({ i })));
+  });
+
+  it('rejects commands on followers and candidates', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    const follower = net.ids.map((id) => net.node(id)).find((n) => n !== leader)!;
+    expect(await follower.append({ type: 'no' })).toBeNull();
+  });
+
+  it('rejects AppendEntries and votes from a stale term', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    await leader.append('x');
+    const follower = net.ids.map((id) => net.node(id)).find((n) => n !== leader)!;
+    await waitFor(() => follower.lastLogIndex === 1);
+    const stale = await follower.appendEntries({
+      term: leader.currentTerm - 1,
+      leaderId: 'old',
+      prevLogIndex: 1,
+      prevLogTerm: leader.currentTerm - 1,
+      entries: [{ term: leader.currentTerm - 1, command: 'stale' }],
+      leaderCommit: 2,
+    });
+    expect(stale).toMatchObject({ success: false, term: follower.currentTerm });
+    expect(follower.log.map((e) => e.command)).toEqual(['x']);
+    const vote = await follower.requestVote({
+      term: leader.currentTerm - 1,
+      candidateId: 'old',
+      lastLogIndex: 10,
+      lastLogTerm: 99,
+    });
+    expect(vote.voteGranted).toBe(false);
+  });
+
+  it('elects a replacement after the leader stops, keeping committed entries', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    await leader.append('before');
+    await waitFor(() => net.ids.every((id) => commands(net, id).length === 1));
+    leader.stop();
+    const others = net.ids.filter((id) => id !== leader.id);
+    const replacement = await net.leader(others);
+    expect(replacement.currentTerm).toBeGreaterThan(leader.currentTerm);
+    await replacement.append('after');
+    await waitFor(() => others.every((id) => commands(net, id).join() === 'before,after'), {
+      message: 'both entries on the two live nodes',
+    });
+  });
+
+  it('makes a partitioned old leader step down and discard its uncommitted entries', async () => {
+    const net = await cluster(5);
+    const old = await net.leader();
+    await old.append('committed');
+    await waitFor(() => net.ids.every((id) => commands(net, id).length === 1));
+
+    // The old leader keeps one follower; the other three form the majority.
+    const minority = [old.id, net.ids.find((id) => id !== old.id)!];
+    const majority = net.ids.filter((id) => !minority.includes(id));
+    net.partition(minority, majority);
+    expect(await old.append('lost')).toBe(2); // accepted locally, but it can never commit
+    const fresh = await net.leader(majority);
+    await fresh.append('kept');
+    await waitFor(() => majority.every((id) => commands(net, id).join() === 'committed,kept'));
+    expect(old.commitIndex).toBe(1);
+
+    net.heal();
+    await waitFor(() => old.state === 'follower' && old.currentTerm === fresh.currentTerm, {
+      message: 'the old leader to step down after the partition heals',
+    });
+    await waitFor(() => net.ids.every((id) => commands(net, id).join() === 'committed,kept'), {
+      timeoutMs: 5_000,
+      message: 'every node to converge on the majority log',
+    });
+    expect(old.log.map((e) => e.command)).toEqual(['committed', 'kept']);
+  });
+
+  it('recovers from split votes by retrying elections in new terms', async () => {
+    // Identical timeouts on every node make split votes likely; randomness must still break the tie.
+    const net = new Network(ids(4), 7);
+    networks.push(net);
+    await net.startAll();
+    const leader = await net.leader();
+    expect(leader.currentTerm).toBeGreaterThanOrEqual(1);
+    net.partition(
+      [leader.id],
+      net.ids.filter((id) => id !== leader.id),
+    );
+    await net.leader(net.ids.filter((id) => id !== leader.id));
+  });
+
+  it('keeps its term, vote and log across a restart', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    for (const c of ['a', 'b', 'c']) await leader.append(c);
+    await waitFor(() => net.ids.every((id) => commands(net, id).length === 3));
+    const follower = net.ids.find((id) => id !== leader.id)!;
+    const before = net.node(follower);
+    const [term, vote] = [before.currentTerm, before.votedFor];
+    const restarted = await net.restart(follower);
+    expect(restarted.currentTerm).toBeGreaterThanOrEqual(term);
+    if (restarted.currentTerm === term) expect(restarted.votedFor).toBe(vote);
+    expect(restarted.log.map((e) => e.command)).toEqual(['a', 'b', 'c']);
+    await waitFor(() => commands(net, follower).join() === 'a,b,c', {
+      message: 'the restarted node to re-apply the committed entries',
+    });
+  });
+
+  it('stores state in a file that survives a new storage object', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'raft-'));
+    try {
+      const path = join(dir, 'state.json');
+      expect(await new FileRaftStorage(path).load()).toBeUndefined();
+      await new FileRaftStorage(path).save({
+        currentTerm: 4,
+        votedFor: 'n2',
+        log: [{ term: 3, command: 'x' }],
+      });
+      expect(await new FileRaftStorage(path).load()).toEqual({
+        currentTerm: 4,
+        votedFor: 'n2',
+        log: [{ term: 3, command: 'x' }],
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

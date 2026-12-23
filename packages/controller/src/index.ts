@@ -41,12 +41,16 @@ export {
 export { redisKeys, type RedisKeys } from './redis-keys.js';
 export { parseTopicConfig, topicConfigSchema, type TopicConfig } from './topic-config.js';
 export {
+  FileRaftStorage,
+  MemoryRaftStorage,
   RaftNode,
   type AppendEntriesRequest,
   type AppendEntriesResponse,
+  type RaftHardState,
   type RaftLogEntry,
   type RaftNodeOptions,
   type RaftState,
+  type RaftStorage,
   type RaftTransport,
   type RequestVoteRequest,
   type RequestVoteResponse,

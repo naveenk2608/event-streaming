@@ -4,6 +4,9 @@ import { Counter, Gauge, Histogram, Registry } from '@prometheus-io/client';
 import { apiKeyName, isApiKey } from '@tributary/protocol';
 import { createLogger, type Logger } from '@tributary/common';
 
+/** Sampling interval of the event-loop delay histogram; every sample includes it, so it is subtracted. */
+const EVENT_LOOP_RESOLUTION_MS = 10;
+
 export interface BrokerMetricsState {
   underReplicatedPartitions: number;
   offlinePartitions: number;
@@ -13,12 +16,14 @@ export interface BrokerMetricsState {
 
 export class BrokerMetrics {
   readonly registry = new Registry();
-  private readonly eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+  private readonly eventLoopDelay = monitorEventLoopDelay({ resolution: EVENT_LOOP_RESOLUTION_MS });
   private httpServer: Server | undefined;
   private readonly produceRequests: Counter<'acks'>;
   private readonly fetchRequests: Counter<'kind'>;
   private readonly bytesIn: Counter;
   private readonly bytesOut: Counter;
+  private readonly topicBytesIn: Counter<'topic'>;
+  private readonly topicBytesOut: Counter<'topic' | 'kind'>;
   private readonly requestDuration: Histogram<'api'>;
   private readonly underReplicatedPartitions: Gauge;
   private readonly offlinePartitions: Gauge;
@@ -53,6 +58,18 @@ export class BrokerMetrics {
     this.bytesOut = new Counter({
       name: 'trib_bytes_out_total',
       help: 'Bytes sent to client and replica connections.',
+      registers: [this.registry],
+    });
+    this.topicBytesIn = new Counter({
+      name: 'trib_topic_bytes_in_total',
+      help: 'Record batch bytes appended through Produce, per topic.',
+      labelNames: ['topic'],
+      registers: [this.registry],
+    });
+    this.topicBytesOut = new Counter({
+      name: 'trib_topic_bytes_out_total',
+      help: 'Record batch bytes returned by Fetch, per topic and consumer or replica kind.',
+      labelNames: ['topic', 'kind'],
       registers: [this.registry],
     });
     this.requestDuration = new Histogram({
@@ -100,10 +117,12 @@ export class BrokerMetrics {
     });
     this.eventLoopLag = new Gauge({
       name: 'trib_event_loop_lag_seconds',
-      help: 'Mean event loop delay in seconds.',
+      help: 'Mean event loop delay in seconds since the previous scrape.',
       collect: function () {
         const mean = eventLoopDelay.mean;
-        this.set(Number.isFinite(mean) ? mean / 1e9 : 0);
+        this.set(Number.isFinite(mean) ? Math.max(0, mean / 1e9 - EVENT_LOOP_RESOLUTION_MS / 1e3) : 0);
+        // A fresh window per scrape, so a stall shows up now and does not fade into a lifetime average.
+        eventLoopDelay.reset();
       },
       registers: [this.registry],
     });
@@ -129,6 +148,14 @@ export class BrokerMetrics {
 
   recordBytesOut(bytes: number): void {
     this.bytesOut.inc(bytes);
+  }
+
+  recordTopicBytesIn(topic: string, bytes: number): void {
+    if (bytes > 0) this.topicBytesIn.inc({ topic }, bytes);
+  }
+
+  recordTopicBytesOut(topic: string, kind: 'consumer' | 'replica', bytes: number): void {
+    if (bytes > 0) this.topicBytesOut.inc({ topic, kind }, bytes);
   }
 
   recordIsrChange(before: readonly number[], after: readonly number[]): void {

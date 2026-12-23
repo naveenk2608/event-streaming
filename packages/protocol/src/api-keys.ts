@@ -17,6 +17,7 @@ export const ApiKey = {
   AlterPartition: 14,
   OffsetsForLeaderEpoch: 15,
   InitProducerId: 16,
+  DescribeGroups: 17,
 } as const;
 export type ApiKey = (typeof ApiKey)[keyof typeof ApiKey];
 

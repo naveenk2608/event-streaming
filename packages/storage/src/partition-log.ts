@@ -1,12 +1,23 @@
-import { mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SerialQueue, type Logger } from '@tributary/common';
-import { nextOffsetAfter, stampBatch, validateBatch, type RecordBatchHeader } from '@tributary/protocol';
+import {
+  CorruptRecordBatchError,
+  decodeRecordBatch,
+  encodeCompactedBatch,
+  isCompacted,
+  nextOffsetAfter,
+  scanBatches,
+  stampBatch,
+  validateBatch,
+  type RecordBatchHeader,
+} from '@tributary/protocol';
 import { resolveLogConfig, type LogConfig } from './config.js';
 import { LogClosedError, NonContiguousAppendError, OffsetOutOfRangeError } from './errors.js';
 import { LEADER_EPOCH_CHECKPOINT_FILE, LeaderEpochCache } from './leader-epoch-cache.js';
 import { ProducerStateManager } from './producer-state.js';
-import { parseSegmentFileName, Segment, type RecoveryReport } from './segment.js';
+import { selectCompactionRecords } from './log-compaction.js';
+import { parseSegmentFileName, Segment, segmentFileStem, type RecoveryReport } from './segment.js';
 
 export interface PartitionLogOptions {
   config?: Partial<LogConfig>;
@@ -46,6 +57,14 @@ export interface ReadResult {
   logEndOffset: number;
 }
 
+export interface CompactionResult {
+  /** Closed segments that were rewritten. */
+  segmentsRewritten: number;
+  recordsRemoved: number;
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
 export interface SegmentInfo {
   baseOffset: number;
   nextOffset: number;
@@ -60,6 +79,10 @@ export class PartitionLog {
   private readonly queue = new SerialQueue();
   private flushTimer: NodeJS.Timeout | undefined;
   private closed = false;
+  /** Set while compaction swaps a segment's files; reads wait for it. */
+  private swap: Promise<void> | undefined;
+  /** Compaction runs one at a time per log. */
+  private compacting = false;
   /** Idempotent-producer sequences, rebuilt from batch headers on open and after truncation. */
   readonly producers = new ProducerStateManager();
 
@@ -188,6 +211,9 @@ export class PartitionLog {
    */
   appendAsLeader(batch: Buffer, leaderEpoch: number): Promise<AppendResult> {
     const header = validateBatch(batch);
+    if (isCompacted(header)) {
+      throw new CorruptRecordBatchError('Only log compaction writes compacted batches; producers cannot');
+    }
     return this.queue.run(async () => {
       this.ensureOpen();
       const original = this.producers.check(header);
@@ -212,6 +238,8 @@ export class PartitionLog {
     const header = validateBatch(batch);
     return this.queue.run(async () => {
       this.ensureOpen();
+      // Compaction keeps every batch's offset range (an emptied run stays as one empty batch), so a
+      // follower's copy continues exactly even across compacted batches.
       if (header.baseOffset !== this.logEndOffset) {
         throw new NonContiguousAppendError(this.logEndOffset, header.baseOffset);
       }
@@ -267,6 +295,7 @@ export class PartitionLog {
    * reaching past `maxOffset`. Throws OffsetOutOfRangeError below the log start or past the LEO.
    */
   async read(offset: number, options: ReadOptions): Promise<ReadResult> {
+    while (this.swap) await this.swap;
     this.ensureOpen();
     const logStartOffset = this.logStartOffset;
     const logEndOffset = this.logEndOffset;
@@ -338,6 +367,8 @@ export class PartitionLog {
   deleteRetainedSegments(): Promise<number> {
     return this.queue.run(async () => {
       this.ensureOpen();
+      // A compact-only topic keeps old segments: compaction, not age or size, decides what goes.
+      if (this.config.cleanupPolicy === 'compact') return 0;
       const closedSegments = this.segments.slice(0, -1);
       let count = 0;
       if (this.config.retentionMs >= 0) {
@@ -370,6 +401,153 @@ export class PartitionLog {
     });
   }
 
+  /**
+   * Log compaction (ADR 0007): keeps only the newest record per key in closed segments that end at or
+   * below `cleanableOffset` (the high watermark, so nothing uncommitted decides what survives), drops
+   * tombstones older than delete.retention.ms, and keeps every null-key record. Offsets never change:
+   * rewritten batches keep their offset range, and consecutive batches that lose every record become one
+   * empty batch covering their range, so offsets stay contiguous for followers and recovery. A producer's
+   * newest batch keeps its own (possibly empty) batch, so idempotence still recognises a resend.
+   * The active segment is never rewritten.
+   */
+  async compact(cleanableOffset: number): Promise<CompactionResult> {
+    const result: CompactionResult = {
+      segmentsRewritten: 0,
+      recordsRemoved: 0,
+      bytesBefore: 0,
+      bytesAfter: 0,
+    };
+    if (this.compacting) return result;
+    this.compacting = true;
+    try {
+      this.ensureOpen();
+      const closed: Segment[] = [];
+      for (const seg of this.segments.slice(0, -1)) {
+        if (seg.nextOffset > cleanableOffset) break;
+        closed.push(seg);
+      }
+      if (closed.length === 0) return result;
+
+      // Pass 1: the newest offset of every key, and each producer's newest batch anywhere in the log.
+      const contents = new Map<Segment, Buffer>();
+      const keyed = [];
+      for (const seg of closed) {
+        const data = await seg.readAll();
+        contents.set(seg, data);
+        for (const { position, size } of scanBatches(data)) {
+          const { records } = await decodeRecordBatch(data.subarray(position, position + size), {
+            verifyCrc: false,
+          });
+          keyed.push(...records);
+        }
+        await yieldToEventLoop();
+      }
+      const nowMs = this.clock();
+      const survivors = new Set(
+        selectCompactionRecords(keyed, { deleteRetentionMs: this.config.deleteRetentionMs, nowMs }).map(
+          (r) => r.offset,
+        ),
+      );
+      const newestBatchOf = new Map<number, number>();
+      for (const seg of this.segments) {
+        for await (const h of seg.headers()) {
+          if (h.producerId >= 0) newestBatchOf.set(h.producerId, h.baseOffset);
+        }
+      }
+
+      // Pass 2: rewrite each closed segment that loses anything.
+      for (const seg of closed) {
+        const data = contents.get(seg)!;
+        const parts: Buffer[] = [];
+        let removed = 0;
+        // A run of batches that lost every record, kept as one empty batch so offsets stay contiguous.
+        let emptied: RecordBatchHeader | undefined;
+        const flushEmptied = async () => {
+          if (emptied) parts.push(await encodeCompactedBatch([], emptied));
+          emptied = undefined;
+        };
+        for (const { position, size, header } of scanBatches(data)) {
+          const raw = data.subarray(position, position + size);
+          const { records } = await decodeRecordBatch(raw, { verifyCrc: false });
+          const kept = records.filter((r) => survivors.has(r.offset));
+          removed += records.length - kept.length;
+          const producerNewest =
+            header.producerId >= 0 && newestBatchOf.get(header.producerId) === header.baseOffset;
+          if (kept.length === 0 && !producerNewest) {
+            if (emptied && emptied.leaderEpoch === header.leaderEpoch) {
+              emptied = {
+                ...emptied,
+                lastOffsetDelta: nextOffsetAfter(header) - 1 - emptied.baseOffset,
+                maxTimestamp: Math.max(emptied.maxTimestamp, header.maxTimestamp),
+              };
+            } else {
+              await flushEmptied();
+              emptied = { ...header, producerId: -1, producerEpoch: -1, baseSequence: -1 };
+            }
+            continue;
+          }
+          await flushEmptied();
+          parts.push(kept.length === records.length ? raw : await encodeCompactedBatch(kept, header));
+        }
+        await flushEmptied();
+        if (removed === 0) continue;
+        const rewritten = Buffer.concat(parts);
+        if (await this.replaceSegment(seg, rewritten)) {
+          result.segmentsRewritten += 1;
+          result.recordsRemoved += removed;
+          result.bytesBefore += data.length;
+          result.bytesAfter += rewritten.length;
+        }
+        await yieldToEventLoop();
+      }
+      if (result.segmentsRewritten > 0) {
+        await this.queue.run(() => this.rebuildProducerState());
+        this.logger?.info({ dir: this.dir, ...result }, 'compacted log');
+      }
+      return result;
+    } finally {
+      this.compacting = false;
+    }
+  }
+
+  /**
+   * Swaps a closed segment's files for `data`, written to a temporary file first. Appends wait in the
+   * queue and reads wait on `swap`, so nobody sees the segment half replaced; a crash leaves either the
+   * old file or the new one, plus a stray .tmp file that open removes. Returns false if the segment went
+   * away meanwhile (retention or truncation).
+   */
+  private async replaceSegment(old: Segment, data: Buffer): Promise<boolean> {
+    const stem = join(this.dir, segmentFileStem(old.baseOffset));
+    const tmp = `${stem}.log.tmp`;
+    await writeFile(tmp, data, { flush: true });
+    return this.queue.run(async () => {
+      const at = this.segments.indexOf(old);
+      if (at < 0 || at === this.segments.length - 1 || this.closed) {
+        await rm(tmp, { force: true });
+        return false;
+      }
+      let done!: () => void;
+      this.swap = new Promise<void>((resolve) => (done = resolve));
+      try {
+        await old.close(); // waits for reads already in progress
+        await rm(`${stem}.index`, { force: true }); // rebuilt from the new file on open
+        await rename(tmp, `${stem}.log`);
+        const { segment } = await Segment.open(this.dir, old.baseOffset, {
+          indexIntervalBytes: this.config.indexIntervalBytes,
+          recover: false,
+          active: false,
+          nextBaseOffset: (this.segments[at + 1] as Segment).baseOffset,
+          createdAtMs: old.createdAtMs,
+        });
+        this.segments[at] = segment;
+        return true;
+      } finally {
+        this.swap = undefined;
+        done();
+      }
+    });
+  }
+
   /** fsyncs the active segment and its index. */
   flush(): Promise<void> {
     return this.queue.run(async () => {
@@ -396,3 +574,6 @@ export class PartitionLog {
     await rm(this.dir, { recursive: true, force: true });
   }
 }
+
+/** Lets other work run between batches of a long compaction pass. */
+const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));

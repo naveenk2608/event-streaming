@@ -2,24 +2,30 @@
 
 ## Resume here
 
-- **Current phase:** Phase 10 (stretch goal: log compaction). Phase 9 (Raft controller quorum) has a consensus core scaffold; the existing lease controller remains active.
-- **Done so far (Phase 10):**
-  - Added the first pure log-compaction selector in `packages/storage/src/log-compaction.ts`.
-  - Added unit coverage for latest-value selection, tombstone retention and null-key records.
-- **Next step:** Integrate the selector with segment decoding and closed-segment rewriting, then add topic compaction configuration.
+- **Current phase:** Phase 9 (Raft controller quorum), integration. Phases 0-8 and Phase 10 are complete apart from the checks that only CI can run (see Known issues). The Raft consensus core is done and tested; the PostgreSQL/Redis lease controller is still the one in use.
+- **Next step:** Phase 9 integration: run a `RaftNode` per broker for the controller quorum (FileRaftStorage under the data directory, transport over the broker protocol), replicate controller commands and metadata snapshots through it, and fence by Raft term. Keep the lease controller until the cluster, replication and consumer-group suites pass on the Raft controller (ADR 0006).
+- **Done so far (Phase 10, complete):**
+  - `PartitionLog.compact` in `packages/storage/src/partition-log.ts`, run by the retention task on topics with `cleanup.policy=compact` (or `compact,delete`). It compacts closed segments that end at or below the high watermark, which the broker passes in as the cleanable offset. The newest record per key survives, null-key records stay, and tombstones go after `delete.retention.ms`.
+  - Offsets never change: rewritten batches keep their range and set the compacted attribute (bit 3); a run of emptied batches becomes one empty batch, so offsets stay contiguous for followers and recovery. A producer's newest batch stays, so idempotent resends are still duplicates. Segments are swapped through a `.tmp` file and one rename. ADR 0007 and PLAN.md's record batch table describe the format change.
+  - Tests: `packages/protocol/test/record-batch.test.ts` (compacted batches), `packages/storage/test/log-compaction.test.ts` (each Done-when check, reopen, producer state, follower copies, compact-only retention) and `tests/integration/compaction.test.ts` (a replicated compacted topic; a follower that missed everything copies the compacted leader and serves it after failover).
 - **Done so far (Phase 9):**
-  - Added the first Raft consensus core in `packages/controller/src/raft.ts` and ADR 0006.
-  - Added a unit test scaffold for leader election, log replication and follower write rejection.
-- **Next step:** Complete Raft failover tests, then integrate controller commands and metadata snapshots.
-- **Core baseline:** Complete. Phases 0-8 are complete; phases 0-5 are tagged `phase-0`..`phase-5`, and phases 6-8 are tagged `phase-6`..`phase-8`.
-- **Done so far (Phase 8):**
-  - Added [README.md](./README.md) with the architecture diagram, common commands, a one-command `npm run demo:cluster` quick start, shutdown command and CLI examples. The chaos CI job now runs three repeated matrix passes for workflow-dispatch and nightly chaos runs.
-- **Done so far (Phase 7):**
-  - Added Prometheus metrics in `packages/broker/src/metrics.ts`: produce/fetch requests, bytes in/out, request durations, ISR shrink/expand counters, under-replicated/offline partition gauges, purgatory sizes and event-loop lag. The broker exposes `/metrics` on `TRIB_METRICS_PORT`, and Compose assigns 9401-9403. Unit coverage passes; the live integration test needs Docker Desktop/PostgreSQL and Redis running locally.
-  - Added a Fastify admin API (`/health`, `/api/cluster`, `/api/topics`, `/api/topics/:topic`, `/api/events`) and a live Vite dashboard for brokers, topics and partition health. Added Prometheus and a provisioned Grafana "Tributary Operations" dashboard with broker availability, under-replicated partitions and offline partitions.
-  - Added Playwright coverage for the dashboard and Compose wiring for broker, admin, dashboard, Prometheus and Grafana ports. CI installs Chromium and runs the dashboard test; the Compose job starts the cluster profile and probes all operational endpoints.
-  - CI's first live Compose pass passed integration and dashboard checks. The Compose operations probe exposed a metrics response-delivery edge, so it now suppresses response body dumping and sends an explicit content length plus connection close; logs are collected on endpoint failures.
-- **Done so far (Phase 6):**
+  - `packages/controller/src/raft.ts`: elections with randomized timeouts (re-armed every election, so split votes recover), log replication with consistency checks and follower hints, commitment by majority of current-term entries, follower commits capped at what the leader's request proved, replies from older terms ignored, and persistence of term, vote and log through `RaftStorage` (`MemoryRaftStorage`, `FileRaftStorage`) before every answer. All state changes run on one serial queue.
+  - `packages/controller/test/raft.test.ts` runs nodes over an in-memory network that can partition: one leader per term over ten seeds, ordered commit, follower and stale-term rejection, failover, a partitioned old leader in a five-node quorum stepping down and discarding its uncommitted entry, split votes, restarts and the file storage.
+  - Not done: the controller does not use it yet (see Next step), so Done-when 5 (existing guarantees on the Raft controller) is open.
+- **Done so far (Phase 8, complete):**
+  - README with the architecture diagram, a one-command `npm run demo:cluster` quick start, the dashboard, benchmark and demo notes. The chaos CI job runs three repeated matrix passes on workflow-dispatch and nightly.
+  - Toxiproxy between brokers: `tests/integration/network-partition.test.ts` cuts and heals replication links under the chaos verifier (replica fetchers have a `mapLeaderAddress` test hook). Passed 4 of 4 local runs.
+  - Benchmarks: `bench/results.md` (producer baseline, unchanged) and `bench/e2e-results.md` (`npm run bench:e2e`: record sizes, batch sizes, ack and end-to-end latency).
+  - Profiling pass: `docs/profiling.md`. Event-loop lag stayed under 4 ms with three brokers and the clients on one loop; the CPU leads are one file write per appended batch and the header reads in `Segment.locate`.
+  - Failover demo: `npm run demo:failover` kills a leader during an acks=all load and runs the verifier; a recorded run is in `docs/demo/failover.md` (writes pause about 2 s, nothing acknowledged lost).
+  - Fixed `ChaosVerifier.verify`, which hung on a partition with no records because `waitFor` treats a high watermark of 0 as not ready.
+- **Done so far (Phase 7, complete):**
+  - Broker metrics (`packages/broker/src/metrics.ts`): every metric in the PLAN.md table plus per-topic byte counters. Under-replicated partitions are reported by their leader and offline ones by the active controller, so sums over brokers count each partition once; ISR changes count on the leader; event-loop lag is the mean since the previous scrape.
+  - Admin API (`packages/admin-api`): every endpoint in PLAN.md, the DescribeGroups API (17, ADR 0008) behind `GET /groups`, `trib_consumer_group_lag` on `/metrics`, an `/events` stream pushed on every `trib:events` message (the controller publishes after each metadata push) and every two seconds. Topic config and registered brokers come from PostgreSQL, so a stopped broker shows as down.
+  - Dashboard: four pages (cluster overview, topic detail, consumer groups with lag over time, message browser), live from `/events`, every cluster value escaped. Playwright covers each page, a stopped broker and escaping.
+  - Grafana: panels for every broker metric and consumer lag; Prometheus also scrapes the admin API.
+  - Verified locally against three brokers, the admin API, Prometheus and Grafana: stopping a broker showed 2 live brokers and 3 under-replicated partitions within 2 s, back to 0 four seconds after the restart (Done-when 1 and 2). `tests/integration/admin-api.test.ts` and `tests/integration/metrics.test.ts` check the same in-process.
+- **Phase 6 recap (done):**
   - Step 1, broker idempotence. InitProducerId (16): `initProducerIdRequestSchema`/`initProducerIdResponseSchema`, `MetadataStore.nextProducerId` (`producer_id_seq`), `Controller.initProducerId` (epoch 0, NOT_CONTROLLER elsewhere) and the broker route. `packages/storage/src/producer-state.ts` (`ProducerStateManager`): the last 5 batches per producer id. A resend of one of them is a duplicate; a gap, an older epoch, or an unknown producer/new epoch not starting at sequence 0 throws `OutOfOrderSequenceError`. Sequences wrap at 2^31. `PartitionLog` checks it inside the append queue (`appendAsLeader` returns the original offsets with `duplicate: true` and writes nothing), updates it on every leader and follower write, and rebuilds it from batch headers on open (`Segment.headers()`, read in 1 MiB chunks) and after `truncateTo`; `truncateFullyAndStartAt` clears it. ReplicaManager maps the error to OUT_OF_ORDER_SEQUENCE. Tests: `packages/storage/test/producer-state.test.ts` and `tests/integration/idempotence.test.ts` (new ids each time, duplicate/gap over the wire, and a new leader recognising a resent batch after the old leader dies).
   - Step 2, the batching producer (`packages/client/src/producer.ts`, ADR 0005): `send()` picks the partition (murmur2 for keys; keyless records stick to one partition until its batch is sent), reserves `buffer.memory` (waits while it is used up; `blockedSends`/`bufferedBytes` show it) and appends to the partition's open batch. A batch goes out when it reaches `batchSize` (16 384) or has waited `lingerMs` (5); each drain pass sends every ready batch for one leader in one Produce request, at most `maxInFlightRequestsPerConnection` (5) requests per broker and one batch per partition, so retries never reorder records. Retriable errors back off (`retryBackoffMs` doubling to 1 s) until `deliveryTimeoutMs`, then fail with the last error. gzip via `compression`. Idempotence is on by default with acks=all: InitProducerId once, per-partition sequences fixed at the first attempt (a retry resends the same bytes), and a new producer id after OUT_OF_ORDER_SEQUENCE or a batch that failed after being sent. `flush()` also waits for sends still picking a partition or waiting for memory. `stats` counts requests, batches, records, retries and producer id resets. Tests: `packages/client/test/producer.test.ts` (fake cluster) plus the whole integration suite, including the verifier, on the new producer.
   - Step 3, the benchmark: `npm run bench` (`bench/producer-bench.ts`; `--records=N`, default 20 000) starts three in-process brokers and runs the unbatched baseline (`bench/unbatched-producer.ts`, the producer as it was before Phase 6), the batching producer, and batching + gzip, at acks=1 and acks=all, then writes `bench/results.md` (Prettier-formatted). Recorded: batching sends 9.8x the records per second at acks=1 and 5.4x at acks=all, with about 165x fewer Produce requests (Done-when 1). `tests/integration/bench.test.ts` runs it small and checks the request counts.
@@ -38,7 +44,6 @@
   - `packages/controller` holds the lease, heartbeats, PG `MetadataStore` with epoch-fenced transactions, assignment, the `Controller` and the group coordinator.
   - Brokers run in cluster mode (PG + Redis) and apply LeaderAndIsr/UpdateMetadata only from current controller epochs.
   - `tests/helpers/cluster.ts` is the in-process harness; `tests/chaos/` is the container harness (ADR 0003), run in CI with `gh workflow run CI --ref main`.
-- **Next step:** Phase 7, Operations: add broker metrics with prom-client, then implement the admin API, dashboard and Grafana panels; verify broker-down and under-replicated indicators with Playwright.
 - **Implementation notes:**
   - Segment and index files are opened `O_RDWR|O_CREAT` with explicit write positions, because Windows cannot truncate a file opened in append mode.
   - The dev laptop has 7.7 GB RAM. Building the image and running the 3-broker chaos stack locally ran out of memory (Docker Desktop stopped once). Run chaos tests in GitHub Actions with `gh workflow run CI --ref main`, and restart the dev DBs with `docker compose -f docker/docker-compose.yml up -d --wait` after a Docker restart.
@@ -47,8 +52,9 @@
 
 ### Known issues
 
-- None yet.
-- Pause-based chaos tests (paused controller, paused follower) use `docker pause` on brokers running in containers and run in GitHub Actions on Linux. That was the user's instruction, because Windows has no SIGSTOP; it needs an ADR when the chaos harness is built.
+- Checks that need CI and could not run in the environment used on 2026-12-23: the Playwright dashboard tests (no browser download there), the Compose job (image builds there had no registry access) and the container chaos suite (`gh workflow run CI --ref <branch>`). Everything else, including all 64 integration tests with Toxiproxy, passed locally.
+- Phase 9 is not integrated with the controller yet (see Next step).
+- Pause-based chaos tests (paused controller, paused follower) use `docker pause` on brokers running in containers and run in GitHub Actions on Linux, because Windows has no SIGSTOP (ADR 0003).
 
 ## Phases
 
@@ -83,10 +89,21 @@
   - [x] The benchmark shows batching beating the unbatched Phase 2 producer, recorded in `bench/results.md`
   - [x] A test that drops produce responses through Toxiproxy to force retries finds no duplicates with idempotence on (CI run 46437456824)
 - [ ] **Phase 7: Operations**
-  - [x] Stopping a broker shows up on the dashboard and in Grafana within seconds and clears after a restart
-  - [x] The under-replicated panels light up too (once Phase 4 exists)
-  - [x] Playwright tests pass for every dashboard page
-- [x] **Phase 8: Hardening and showcase**
-  - [x] CI is green
-  - [x] The chaos suite passes on repeated seeded runs
+  - [x] Stopping a broker shows up on the dashboard and in Grafana within seconds and clears after a restart (checked live with Prometheus and Grafana; `tests/integration/admin-api.test.ts`)
+  - [x] The under-replicated panels light up too (once Phase 4 exists) (`tests/integration/metrics.test.ts`)
+  - [ ] Playwright tests pass for every dashboard page (written for all four pages; waiting on CI)
+- [ ] **Phase 8: Hardening and showcase**
+  - [ ] CI is green (waiting on the pull request's run)
+  - [ ] The chaos suite passes on repeated seeded runs (in-process suites pass repeatedly; the container matrix runs on workflow-dispatch)
   - [x] Someone new can start a 3-broker cluster from the README with one command
+- [ ] **Phase 9: Raft controller quorum** (stretch)
+  - [x] A three-node quorum elects a leader (`packages/controller/test/raft.test.ts`)
+  - [x] It replicates and commits commands
+  - [x] It elects a replacement after leader loss
+  - [x] It rejects writes from followers and stale terms
+  - [ ] The existing cluster, replication and consumer-group guarantees hold on the Raft controller
+- [x] **Phase 10: Log compaction** (stretch)
+  - [x] Only the latest value per key survives (`packages/storage/test/log-compaction.test.ts`, `tests/integration/compaction.test.ts`)
+  - [x] Old tombstones expire
+  - [x] Null-key records remain readable
+  - [x] Active segments are never rewritten

@@ -25,6 +25,8 @@ describe('BrokerMetrics', () => {
     metrics.recordIsrChange([1, 2], [1, 2, 3]);
     metrics.recordBytesIn(128);
     metrics.recordBytesOut(256);
+    metrics.recordTopicBytesIn('orders', 100);
+    metrics.recordTopicBytesOut('orders', 'replica', 60);
     metrics.startRequest(ApiKey.Produce)();
 
     const response = await fetch(`http://127.0.0.1:${metrics.port}/metrics`);
@@ -36,6 +38,8 @@ describe('BrokerMetrics', () => {
     expect(body).toContain('trib_fetch_requests_total{kind="consumer"} 1');
     expect(body).toContain('trib_bytes_in_total 128');
     expect(body).toContain('trib_bytes_out_total 256');
+    expect(body).toContain('trib_topic_bytes_in_total{topic="orders"} 100');
+    expect(body).toContain('trib_topic_bytes_out_total{topic="orders",kind="replica"} 60');
     expect(body).toContain('trib_under_replicated_partitions 2');
     expect(body).toContain('trib_offline_partitions 1');
     expect(body).toContain('trib_purgatory_size{op="fetch"} 3');

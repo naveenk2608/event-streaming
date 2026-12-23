@@ -25,6 +25,8 @@ export const topicConfigSchema = z
     'retention.bytes': num.pipe(z.number().min(-1)),
     'min.insync.replicas': num.pipe(z.number().min(1)),
     'unclean.leader.election.enable': bool,
+    'cleanup.policy': z.enum(['delete', 'compact', 'compact,delete']),
+    'delete.retention.ms': num.pipe(z.number().nonnegative()),
   })
   .partial()
   .strict();

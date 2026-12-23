@@ -53,6 +53,52 @@ describe('broker Prometheus metrics', () => {
     expect(body).toMatch(/trib_fetch_requests_total\{kind="consumer"\} [1-9]\d*/);
     expect(body).toMatch(/trib_bytes_in_total [1-9]\d*/);
     expect(body).toMatch(/trib_bytes_out_total [1-9]\d*/);
+    expect(body).toMatch(/trib_topic_bytes_in_total\{topic="metrics"\} [1-9]\d*/);
+    expect(body).toMatch(/trib_topic_bytes_out_total\{topic="metrics",kind="consumer"\} [1-9]\d*/);
     expect(body).toMatch(/trib_request_duration_seconds_count\{api="Produce"\} [1-9]\d*/);
+  });
+
+  it('counts each under-replicated and offline partition once across the cluster', async () => {
+    tc = await startCluster({ brokers: 3 });
+    client = new ClusterClient({ bootstrap: tc.bootstrap });
+    const admin = new AdminClient(client);
+    await admin.createTopic({ name: 'health', partitions: 3, replicationFactor: 3 });
+    await admin.createTopic({ name: 'single', partitions: 1, replicationFactor: 1 });
+    await tc.waitForTopic('health', 3);
+    await tc.waitForTopic('single', 1);
+    const single = await client.partition('single', 0);
+
+    /** Sums one gauge over the brokers still running, as the Grafana panels do. */
+    const clusterTotal = async (metric: string): Promise<number> => {
+      let total = 0;
+      for (const broker of tc!.brokers.values()) {
+        const body = await (await fetch(`http://127.0.0.1:${broker.metricsPort}/metrics`)).text();
+        const line = body.split('\n').find((l) => l.startsWith(`${metric} `));
+        total += Number(line?.split(' ')[1] ?? 0);
+      }
+      return total;
+    };
+
+    expect(await clusterTotal('trib_under_replicated_partitions')).toBe(0);
+    expect(await clusterTotal('trib_offline_partitions')).toBe(0);
+
+    // The only replica of `single` goes down: every partition of `health` loses one replica too.
+    await tc.stopBroker(single.leader);
+    await waitFor(async () => (await clusterTotal('trib_under_replicated_partitions')) === 3, {
+      timeoutMs: 20_000,
+      message: 'three under-replicated partitions, counted once each',
+    });
+    await waitFor(async () => (await clusterTotal('trib_offline_partitions')) === 1, {
+      timeoutMs: 20_000,
+      message: 'one offline partition, counted once',
+    });
+
+    await tc.restartBroker(single.leader);
+    await waitFor(
+      async () =>
+        (await clusterTotal('trib_under_replicated_partitions')) === 0 &&
+        (await clusterTotal('trib_offline_partitions')) === 0,
+      { timeoutMs: 30_000, message: 'health to clear after the restart' },
+    );
   });
 });

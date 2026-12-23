@@ -1,5 +1,5 @@
 /** Producer, Consumer and AdminClient. */
-export { AdminClient, type ClusterDescription, type NewTopic } from './admin.js';
+export { AdminClient, type ClusterDescription, type GroupLag, type NewTopic } from './admin.js';
 export { ClusterClient, parseBootstrap, type ClusterClientOptions } from './cluster.js';
 export {
   BrokerConnection,
