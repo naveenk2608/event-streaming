@@ -11,10 +11,11 @@ import {
   type OffsetFetchResponse,
 } from '@tributary/protocol';
 import { assignPartitions, type AssignorName } from './assignors.js';
-import { StaleControllerEpochError, type MetadataStore } from './metadata-store.js';
+import type { ControllerStore } from './coordination.js';
+import { StaleControllerEpochError } from './metadata-store.js';
 
 export interface GroupCoordinatorOptions {
-  store: MetadataStore;
+  store: ControllerStore;
   logger: Logger;
   /** Partition count of a topic, from the controller's metadata. */
   partitionCount: (topic: string) => number | undefined;
@@ -121,7 +122,9 @@ export class GroupCoordinator {
   private group(groupId: string): Group {
     let g = this.groups.get(groupId);
     if (!g) {
-      g = { groupId, generation: 0, state: 'Empty', members: new Map(), earliestCompletion: 0 };
+      // A store that keeps generations (the Raft quorum) lets numbering carry on after a failover.
+      const generation = this.options.store.groupGeneration?.(groupId) ?? 0;
+      g = { groupId, generation, state: 'Empty', members: new Map(), earliestCompletion: 0 };
       this.groups.set(groupId, g);
     }
     return g;
@@ -206,6 +209,11 @@ export class GroupCoordinator {
       return;
     }
     g.generation += 1;
+    this.options.store
+      .recordGroupGeneration?.(this.options.controllerEpoch(), g.groupId, g.generation)
+      .catch((err: unknown) =>
+        this.options.logger.debug({ err, groupId: g.groupId }, 'generation not recorded'),
+      );
     const members = [...g.members.values()];
     const assignor =
       members.find((m) => m.assignor === 'roundrobin') && members.every((m) => m.assignor === 'roundrobin')

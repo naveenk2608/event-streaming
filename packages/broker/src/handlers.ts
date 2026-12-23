@@ -28,6 +28,14 @@ import {
   MalformedFrameError,
   metadataRequestSchema,
   updateMetadataRequestSchema,
+  brokerHeartbeatRequestSchema,
+  raftAppendRequestSchema,
+  raftInstallSnapshotRequestSchema,
+  raftVoteRequestSchema,
+  type BrokerHeartbeatResponse,
+  type RaftAppendResponse,
+  type RaftInstallSnapshotResponse,
+  type RaftVoteResponse,
   type AlterPartitionResponse,
   type FindCoordinatorResponse,
   type HeartbeatResponse,
@@ -82,6 +90,12 @@ export interface BrokerRuntime {
   updateMetadata(
     request: ReturnType<typeof updateMetadataRequestSchema.parse>,
   ): Promise<UpdateMetadataResponse>;
+  raftVote(request: ReturnType<typeof raftVoteRequestSchema.parse>): Promise<RaftVoteResponse>;
+  raftAppend(request: ReturnType<typeof raftAppendRequestSchema.parse>): Promise<RaftAppendResponse>;
+  raftInstallSnapshot(
+    request: ReturnType<typeof raftInstallSnapshotRequestSchema.parse>,
+  ): Promise<RaftInstallSnapshotResponse>;
+  brokerHeartbeat(request: ReturnType<typeof brokerHeartbeatRequestSchema.parse>): BrokerHeartbeatResponse;
 }
 
 /** The smallest valid response body for each API, carrying only a top-level error. */
@@ -289,6 +303,26 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
           const req = decodeJson(updateMetadataRequestSchema, request.body, 'UpdateMetadata request');
           return encodeJson(await rt.updateMetadata(req));
         }
+        case ApiKey.RaftVote:
+          return encodeJson(
+            await rt.raftVote(decodeJson(raftVoteRequestSchema, request.body, 'RaftVote request')),
+          );
+        case ApiKey.RaftAppend:
+          return encodeJson(
+            await rt.raftAppend(decodeJson(raftAppendRequestSchema, request.body, 'RaftAppend request')),
+          );
+        case ApiKey.RaftInstallSnapshot:
+          return encodeJson(
+            await rt.raftInstallSnapshot(
+              decodeJson(raftInstallSnapshotRequestSchema, request.body, 'RaftInstallSnapshot request'),
+            ),
+          );
+        case ApiKey.BrokerHeartbeat:
+          return encodeJson(
+            rt.brokerHeartbeat(
+              decodeJson(brokerHeartbeatRequestSchema, request.body, 'BrokerHeartbeat request'),
+            ),
+          );
         default:
           return errorResponseBody(request.apiKey, ErrorCode.INVALID_REQUEST);
       }

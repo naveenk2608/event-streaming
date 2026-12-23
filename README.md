@@ -49,6 +49,19 @@ flowchart LR
 
 The brokers hold partition logs and perform replication. PostgreSQL stores durable cluster metadata and committed consumer offsets. Redis provides controller leases and broker heartbeats. Prometheus scrapes broker metrics; Grafana renders availability and replication health. The dashboard reads cluster/topic state from the Fastify admin API.
 
+## Raft controller mode
+
+By default, one broker at a time holds a controller lease in Redis and writes metadata to PostgreSQL. In Raft mode the brokers need neither. The controller voters replicate every metadata change, committed offset and producer-id allocation through an embedded Raft log, and the quorum leader acts as the controller (Phase 9, [ADR 0006](./docs/decisions/0006-raft-controller-quorum.md)). Give every broker the same voter list:
+
+```bash
+TRIB_CONTROLLER_MODE=raft \
+TRIB_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:9091,2@127.0.0.1:9092,3@127.0.0.1:9093 \
+TRIB_BROKER_ID=1 TRIB_PORT=9091 TRIB_DATA_DIR=./data/broker-1 \
+node packages/broker/dist/bin/broker.js
+```
+
+With Docker Compose, start the cluster with `TRIB_CONTROLLER_MODE=raft TRIB_ADMIN_USE_STORES=false`. Quorum timings are under `TRIB_RAFT__*` (for example `TRIB_RAFT__ELECTION_MIN_MS`). Three voters survive the loss of one. A broker cannot switch modes once it has data, because each mode keeps metadata in a different place.
+
 ## Common commands
 
 ```bash
@@ -57,6 +70,7 @@ npm run typecheck
 npm run lint
 npm test
 npm run test:integration
+npm run test:integration:raft
 npm run test:chaos
 npm run test:dashboard
 npm run bench

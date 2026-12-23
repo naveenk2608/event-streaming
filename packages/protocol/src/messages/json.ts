@@ -400,3 +400,76 @@ export const describeGroupsResponseSchema = z.object({
   groups: z.array(groupDescriptionSchema).default([]),
 });
 export type DescribeGroupsResponse = z.output<typeof describeGroupsResponseSchema>;
+
+// Controller quorum (Phase 9, ADR 0006). RaftVote (18), RaftAppend (19) and RaftInstallSnapshot (20) carry
+// Raft's RPCs between controller voters; BrokerHeartbeat (21) replaces the Redis heartbeat keys.
+
+export const raftVoteRequestSchema = z.object({
+  term: int,
+  candidateId: z.string(),
+  lastLogIndex: int,
+  lastLogTerm: int,
+  preVote: z.boolean().optional(),
+});
+export type RaftVoteRequest = z.output<typeof raftVoteRequestSchema>;
+
+export const raftVoteResponseSchema = z.object({
+  errorCode,
+  term: int.default(0),
+  voteGranted: z.boolean().default(false),
+});
+export type RaftVoteResponse = z.output<typeof raftVoteResponseSchema>;
+
+const raftEntrySchema = z.object({ term: int, command: z.unknown() });
+
+export const raftAppendRequestSchema = z.object({
+  term: int,
+  leaderId: z.string(),
+  prevLogIndex: int,
+  prevLogTerm: int,
+  entries: z.array(raftEntrySchema),
+  leaderCommit: int,
+});
+export type RaftAppendRequest = z.output<typeof raftAppendRequestSchema>;
+
+export const raftAppendResponseSchema = z.object({
+  errorCode,
+  term: int.default(0),
+  success: z.boolean().default(false),
+  matchIndex: int.default(0),
+});
+export type RaftAppendResponse = z.output<typeof raftAppendResponseSchema>;
+
+export const raftInstallSnapshotRequestSchema = z.object({
+  term: int,
+  leaderId: z.string(),
+  lastIncludedIndex: int,
+  lastIncludedTerm: int,
+  data: z.unknown(),
+});
+export type RaftInstallSnapshotRequest = z.output<typeof raftInstallSnapshotRequestSchema>;
+
+export const raftInstallSnapshotResponseSchema = z.object({
+  errorCode,
+  term: int.default(0),
+  matchIndex: int.default(0),
+});
+export type RaftInstallSnapshotResponse = z.output<typeof raftInstallSnapshotResponseSchema>;
+
+export const brokerHeartbeatRequestSchema = z.object({
+  brokerId: int,
+  host: z.string(),
+  port: int,
+  /** New on every broker start, so a restart within one session timeout is still noticed. */
+  incarnation: z.string(),
+  /** Sent once on a clean shutdown, so the controller sees the broker leave at once. */
+  leaving: z.boolean().default(false),
+});
+export type BrokerHeartbeatRequest = z.input<typeof brokerHeartbeatRequestSchema>;
+
+export const brokerHeartbeatResponseSchema = z.object({
+  errorCode,
+  /** The quorum's current leader, or -1 while there is none. */
+  controllerId: int.default(-1),
+});
+export type BrokerHeartbeatResponse = z.output<typeof brokerHeartbeatResponseSchema>;

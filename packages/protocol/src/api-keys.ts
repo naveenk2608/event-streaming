@@ -18,6 +18,10 @@ export const ApiKey = {
   OffsetsForLeaderEpoch: 15,
   InitProducerId: 16,
   DescribeGroups: 17,
+  RaftVote: 18,
+  RaftAppend: 19,
+  RaftInstallSnapshot: 20,
+  BrokerHeartbeat: 21,
 } as const;
 export type ApiKey = (typeof ApiKey)[keyof typeof ApiKey];
 

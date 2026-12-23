@@ -6,7 +6,10 @@ import {
   FileRaftStorage,
   MemoryRaftStorage,
   RaftNode,
+  NotLeaderError,
+  StaleTermError,
   type AppendEntriesRequest,
+  type InstallSnapshotRequest,
   type RaftLogEntry,
   type RequestVoteRequest,
 } from '@tributary/controller';
@@ -33,9 +36,13 @@ class Network {
   readonly applied = new Map<string, Array<{ index: number; entry: RaftLogEntry }>>();
   private readonly cut = new Set<string>();
 
+  /** With snapshots on, each node's state machine is the list of commands it has applied. */
+  readonly machines = new Map<string, unknown[]>();
+
   constructor(
     readonly ids: string[],
     private readonly seed = 1,
+    private readonly snapshotThreshold?: number,
   ) {
     for (const id of ids) {
       this.storages.set(id, new MemoryRaftStorage());
@@ -63,12 +70,27 @@ class Network {
       transport: {
         requestVote: (peer, req: RequestVoteRequest) => deliver(id, peer, (n) => n.requestVote(req)),
         appendEntries: (peer, req: AppendEntriesRequest) => deliver(id, peer, (n) => n.appendEntries(req)),
+        installSnapshot: (peer, req: InstallSnapshotRequest) =>
+          deliver(id, peer, (n) => n.installSnapshot(req)),
       },
       electionMinMs: 30,
       electionMaxMs: 60,
       heartbeatMs: 10,
       random: seeded(this.seed + id.charCodeAt(1)),
-      apply: (entry, index) => this.applied.get(id)!.push({ index, entry }),
+      apply: (entry, index) => {
+        this.applied.get(id)!.push({ index, entry });
+        const machine = this.machines.get(id) ?? [];
+        machine.push(entry.command);
+        this.machines.set(id, machine);
+        return machine.length;
+      },
+      ...(this.snapshotThreshold
+        ? {
+            snapshotThreshold: this.snapshotThreshold,
+            takeSnapshot: () => [...(this.machines.get(id) ?? [])],
+            restoreSnapshot: (data: unknown) => this.machines.set(id, [...((data as unknown[]) ?? [])]),
+          }
+        : {}),
     });
   }
 
@@ -124,8 +146,8 @@ describe('RaftNode', () => {
   const networks: Network[] = [];
   afterEach(() => networks.splice(0).forEach((n) => n.stopAll()));
 
-  async function cluster(size = 3, seed = 1): Promise<Network> {
-    const net = new Network(ids(size), seed);
+  async function cluster(size = 3, seed = 1, snapshotThreshold?: number): Promise<Network> {
+    const net = new Network(ids(size), seed, snapshotThreshold);
     networks.push(net);
     await net.startAll();
     return net;
@@ -280,5 +302,88 @@ describe('RaftNode', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('resolves a proposal with what apply returned once the entry commits', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    const first = await leader.propose('a');
+    const second = await leader.propose('b', { expectedTerm: leader.currentTerm });
+    expect(first).toMatchObject({ index: 1, term: leader.currentTerm, result: 1 });
+    expect(second).toMatchObject({ index: 2, result: 2 });
+    expect(leader.commitIndex).toBe(2);
+  });
+
+  it('refuses proposals on a follower and proposals for an old term', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    const follower = net.ids.map((id) => net.node(id)).find((n) => n !== leader)!;
+    await expect(follower.propose('x')).rejects.toBeInstanceOf(NotLeaderError);
+    await expect(leader.propose('x', { expectedTerm: leader.currentTerm - 1 })).rejects.toBeInstanceOf(
+      StaleTermError,
+    );
+    expect(leader.lastLogIndex).toBe(0);
+  });
+
+  it('rejects a pending proposal when the leader is cut off, so its caller stops acting', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    net.partition(
+      [leader.id],
+      net.ids.filter((id) => id !== leader.id),
+    );
+    await expect(leader.propose('cut off', { timeoutMs: 2_000 })).rejects.toBeInstanceOf(NotLeaderError);
+  });
+
+  it('steps down when it cannot reach a majority (check-quorum)', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    expect(leader.hasQuorumContact()).toBe(true);
+    net.partition(
+      [leader.id],
+      net.ids.filter((id) => id !== leader.id),
+    );
+    await waitFor(() => leader.state !== 'leader', { message: 'the cut-off leader to step down' });
+    expect(leader.hasQuorumContact()).toBe(false);
+  });
+
+  it('does not let a node cut off from the others raise its term (pre-vote)', async () => {
+    const net = await cluster();
+    const leader = await net.leader();
+    const term = leader.currentTerm;
+    const follower = net.ids.find((id) => id !== leader.id)!;
+    net.partition(
+      [follower],
+      net.ids.filter((id) => id !== follower),
+    );
+    await new Promise((r) => setTimeout(r, 400)); // several election timeouts
+    expect(net.node(follower).currentTerm).toBe(term);
+    net.heal();
+    await leader.propose('after heal');
+    expect(leader.state).toBe('leader');
+    expect(leader.currentTerm).toBe(term);
+  });
+
+  it('compacts the log into a snapshot and catches a lagging node up with InstallSnapshot', async () => {
+    const net = await cluster(3, 1, 5);
+    const leader = await net.leader();
+    const lagging = net.ids.find((id) => id !== leader.id)!;
+    net.node(lagging).stop();
+    for (let i = 0; i < 23; i++) await leader.propose(i);
+    expect(leader.snapshotIndex).toBeGreaterThanOrEqual(20);
+    expect(leader.log.length).toBeLessThan(5);
+
+    const restarted = await net.restart(lagging);
+    const all = Array.from({ length: 23 }, (_, i) => i);
+    await waitFor(() => JSON.stringify(net.machines.get(lagging)) === JSON.stringify(all), {
+      message: 'the lagging node to reach the same state through the snapshot',
+    });
+    expect(restarted.snapshotIndex).toBeGreaterThan(0);
+    expect(restarted.lastLogIndex).toBe(23);
+
+    // A node restarted from its own snapshot comes back with the same state.
+    const again = await net.restart(lagging);
+    expect(net.machines.get(lagging)!.length).toBeGreaterThanOrEqual(again.snapshotIndex);
+    await waitFor(() => net.machines.get(lagging)!.length === 23);
   });
 });

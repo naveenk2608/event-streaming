@@ -10,7 +10,7 @@ import {
   ErrorCode,
   updateMetadataResponseSchema,
 } from '@tributary/protocol';
-import { startCluster, type TestCluster } from '../helpers/cluster.js';
+import { startCluster, TEST_CONTROLLER_MODE, type TestCluster } from '../helpers/cluster.js';
 
 describe('cluster and controller', () => {
   let tc: TestCluster | undefined;
@@ -122,61 +122,68 @@ describe('cluster and controller', () => {
     },
   );
 
-  it('rejects the requests of a paused-then-resumed old controller', { timeout: 60_000 }, async () => {
-    tc = await startCluster({ brokers: 3 });
-    const old = await tc.waitForController();
-    const oldEpoch = old.controller.controllerEpoch;
+  // Lease mode only: the PostgreSQL epoch fence. tests/integration/controller-quorum.test.ts covers Raft mode.
+  it.skipIf(TEST_CONTROLLER_MODE === 'raft')(
+    'rejects the requests of a paused-then-resumed old controller',
+    { timeout: 60_000 },
+    async () => {
+      tc = await startCluster({ brokers: 3 });
+      const old = await tc.waitForController();
+      const oldEpoch = old.controller.controllerEpoch;
 
-    // Pause the controller right after it passes its lease check, the way a GC pause or a sleeping laptop
-    // would, and keep it from renewing the lease meanwhile.
-    let resume: () => void = () => {};
-    const paused = new Promise<void>((r) => (resume = r));
-    let reachedPause = false;
-    old.controller.testHooks.beforeAction = async (action) => {
-      if (action !== 'createTopic') return;
-      reachedPause = true;
-      await paused;
-    };
-    const renewer = old.controller as unknown as { renewTimer?: NodeJS.Timeout };
-    clearInterval(renewer.renewTimer);
-    const stalled = old.controller.createTopics([
-      { name: 'from-the-past', partitions: 1, replicationFactor: 1, config: {} },
-    ]);
-    await waitFor(() => reachedPause);
+      // Pause the controller right after it passes its lease check, the way a GC pause or a sleeping laptop
+      // would, and keep it from renewing the lease meanwhile.
+      let resume: () => void = () => {};
+      const paused = new Promise<void>((r) => (resume = r));
+      let reachedPause = false;
+      old.controller.testHooks.beforeAction = async (action) => {
+        if (action !== 'createTopic') return;
+        reachedPause = true;
+        await paused;
+      };
+      const renewer = old.controller as unknown as { renewTimer?: NodeJS.Timeout };
+      clearInterval(renewer.renewTimer);
+      const stalled = old.controller.createTopics([
+        { name: 'from-the-past', partitions: 1, replicationFactor: 1, config: {} },
+      ]);
+      await waitFor(() => reachedPause);
 
-    // The lease expires, another broker takes over with a higher epoch and tells everyone.
-    const next = await waitFor(
-      () => [...tc!.brokers.values()].find((b) => b !== old && b.controller.isActive),
-      {
-        timeoutMs: 20_000,
-      },
-    );
-    expect(next.controller.controllerEpoch).toBeGreaterThan(oldEpoch);
-    await waitFor(() =>
-      [...tc!.brokers.values()].every((b) => b.metadata.controllerEpoch === next.controller.controllerEpoch),
-    );
+      // The lease expires, another broker takes over with a higher epoch and tells everyone.
+      const next = await waitFor(
+        () => [...tc!.brokers.values()].find((b) => b !== old && b.controller.isActive),
+        {
+          timeoutMs: 20_000,
+        },
+      );
+      expect(next.controller.controllerEpoch).toBeGreaterThan(oldEpoch);
+      await waitFor(() =>
+        [...tc!.brokers.values()].every(
+          (b) => b.metadata.controllerEpoch === next.controller.controllerEpoch,
+        ),
+      );
 
-    // First line of defense: brokers reject the old epoch.
-    const codes = await old.controller.pushMetadata();
-    expect([...codes.values()]).toEqual([
-      ErrorCode.STALE_CONTROLLER_EPOCH,
-      ErrorCode.STALE_CONTROLLER_EPOCH,
-      ErrorCode.STALE_CONTROLLER_EPOCH,
-    ]);
-    // Second line of defense: PostgreSQL rejects every transaction under the old epoch.
-    await expect(
-      old.store.withControllerEpoch(oldEpoch, async () => 'should not run'),
-    ).rejects.toBeInstanceOf(StaleControllerEpochError);
+      // First line of defense: brokers reject the old epoch.
+      const codes = await old.controller.pushMetadata();
+      expect([...codes.values()]).toEqual([
+        ErrorCode.STALE_CONTROLLER_EPOCH,
+        ErrorCode.STALE_CONTROLLER_EPOCH,
+        ErrorCode.STALE_CONTROLLER_EPOCH,
+      ]);
+      // Second line of defense: PostgreSQL rejects every transaction under the old epoch.
+      await expect(
+        old.store.withControllerEpoch(oldEpoch, async () => 'should not run'),
+      ).rejects.toBeInstanceOf(StaleControllerEpochError);
 
-    // The paused action resumes and fails without changing anything; the old controller steps down.
-    resume();
-    const result = await stalled;
-    expect(result.errorCode).toBe(ErrorCode.NOT_CONTROLLER);
-    expect(old.controller.isActive).toBe(false);
-    const state = await next.store.loadState();
-    expect(state.topics.map((t) => t.name)).not.toContain('from-the-past');
-    expect(tc.activeController()).toBe(next);
-  });
+      // The paused action resumes and fails without changing anything; the old controller steps down.
+      resume();
+      const result = await stalled;
+      expect(result.errorCode).toBe(ErrorCode.NOT_CONTROLLER);
+      expect(old.controller.isActive).toBe(false);
+      const state = await next.store.loadState();
+      expect(state.topics.map((t) => t.name)).not.toContain('from-the-past');
+      expect(tc.activeController()).toBe(next);
+    },
+  );
 
   it('rejects UpdateMetadata from an older controller epoch', async () => {
     tc = await startCluster({ brokers: 2 });

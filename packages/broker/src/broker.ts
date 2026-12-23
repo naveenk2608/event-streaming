@@ -1,14 +1,19 @@
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { join } from 'node:path';
 import { Redis } from 'ioredis';
 import pg from 'pg';
 import { createLogger, delay, SerialQueue, type Logger } from '@tributary/common';
 import {
   BrokerHeartbeat,
   Controller,
+  FileRaftStorage,
+  leaseCoordination,
   MetadataStore,
   parseTopicConfig,
+  RaftCoordination,
   redisKeys,
   runMigrations,
+  type ControllerCoordination,
   type CreateTopicSpec,
   type RedisKeys,
   type TopicConfig,
@@ -28,9 +33,15 @@ import {
 import type { leaderAndIsrRequestSchema, updateMetadataRequestSchema } from '@tributary/protocol';
 import { LogManager } from '@tributary/storage';
 import type { z } from 'zod';
-import { brokerConfigSchema, type BrokerConfig, type BrokerConfigInput } from './config.js';
+import {
+  brokerConfigSchema,
+  parseQuorumVoters,
+  type BrokerConfig,
+  type BrokerConfigInput,
+} from './config.js';
 import { ClientConnection, type RequestHandler } from './connection.js';
 import { ConnectionPoolTransport } from './controller-transport.js';
+import { QuorumHeartbeat } from './quorum-heartbeat.js';
 import { createRequestHandler, type BrokerRuntime } from './handlers.js';
 import { MetadataCache, type CachedTopic } from './metadata/metadata-cache.js';
 import { Partition, type PartitionState } from './partition.js';
@@ -46,9 +57,13 @@ export interface BrokerStartOptions {
   logger?: Logger;
 }
 
+/** The file in the data directory that holds this voter's Raft term, vote, log and snapshot. */
+export const CONTROLLER_QUORUM_FILE = 'controller-quorum.json';
+
 /**
- * A broker in a cluster: partition logs, a metadata cache fed by the controller, heartbeats into Redis,
- * and the controller code, which runs here while this broker holds the lease.
+ * A broker in a cluster: partition logs, a metadata cache fed by the controller, heartbeats, and the
+ * controller code, which runs here while this broker holds the lease (lease mode) or leads the controller
+ * quorum (Raft mode).
  */
 export class Broker {
   private readonly connections = new Set<ClientConnection>();
@@ -61,18 +76,22 @@ export class Broker {
   readonly fetchers: ReplicaFetcherManager;
   readonly controller: Controller;
   readonly metrics: BrokerMetrics;
-  private readonly heartbeat: BrokerHeartbeat;
+  private readonly heartbeat: BrokerHeartbeat | QuorumHeartbeat;
   private readonly transport: ConnectionPoolTransport;
   readonly keys: RedisKeys;
+  /** Raft mode only: this broker's view of the controller quorum (a voter or not). */
+  readonly quorum: RaftCoordination | undefined;
+  private readonly metadataStore: MetadataStore | undefined;
 
   private constructor(
     readonly config: BrokerConfig,
     readonly logger: Logger,
     readonly logs: LogManager,
-    readonly store: MetadataStore,
-    private readonly pool: pg.Pool,
-    readonly redis: Redis,
+    store: MetadataStore | undefined,
+    private readonly pool: pg.Pool | undefined,
+    private readonly redisClient: Redis | undefined,
   ) {
+    this.metadataStore = store;
     this.replicas = new ReplicaManager(config.brokerId, this.metadata, logger);
     this.metrics = new BrokerMetrics(
       () => {
@@ -105,19 +124,54 @@ export class Broker {
     });
     this.keys = redisKeys(config.redisPrefix);
     this.transport = new ConnectionPoolTransport(`controller-${config.brokerId}`);
-    this.heartbeat = new BrokerHeartbeat(
-      redis,
-      this.keys,
-      config.brokerId,
-      config.heartbeatIntervalMs,
-      config.heartbeatTtlMs,
-      logger,
-    );
+    let coordination: ControllerCoordination;
+    if (config.controllerMode === 'raft') {
+      const voters = parseQuorumVoters(config.controllerQuorumVoters);
+      if (voters.length === 0) throw new Error('Raft mode needs controllerQuorumVoters (id@host:port,...)');
+      this.quorum = new RaftCoordination({
+        brokerId: config.brokerId,
+        voters,
+        transport: this.transport,
+        storage: new FileRaftStorage(join(config.dataDir, CONTROLLER_QUORUM_FILE)),
+        logger: logger.child({ component: 'controller-quorum' }),
+        timings: config.raft,
+        sessionTimeoutMs: config.heartbeatTtlMs,
+      });
+      coordination = this.quorum;
+      this.heartbeat = new QuorumHeartbeat({
+        brokerId: config.brokerId,
+        address: () => ({ host: this.advertisedHost, port: this.port }),
+        voters,
+        coordination: this.quorum,
+        transport: this.transport,
+        intervalMs: config.heartbeatIntervalMs,
+        requestTimeoutMs: config.raft.rpcTimeoutMs,
+        logger,
+      });
+    } else {
+      if (!store || !redisClient) throw new Error('Lease mode needs PostgreSQL and Redis');
+      this.quorum = undefined;
+      coordination = leaseCoordination({
+        brokerId: config.brokerId,
+        store,
+        redis: redisClient,
+        keys: this.keys,
+        leaseMs: config.controller.leaseMs,
+        leaseRenewMs: config.controller.leaseRenewMs,
+        electionIntervalMs: config.controller.electionIntervalMs,
+      });
+      this.heartbeat = new BrokerHeartbeat(
+        redisClient,
+        this.keys,
+        config.brokerId,
+        config.heartbeatIntervalMs,
+        config.heartbeatTtlMs,
+        logger,
+      );
+    }
     this.controller = new Controller({
       brokerId: config.brokerId,
-      store,
-      redis,
-      keys: this.keys,
+      coordination,
       transport: this.transport,
       logger: logger.child({ component: 'controller' }),
       timings: config.controller,
@@ -137,6 +191,7 @@ export class Broker {
     const config = brokerConfigSchema.parse(input);
     const logger =
       options.logger ?? createLogger({ name: 'broker', bindings: { brokerId: config.brokerId } });
+    if (config.controllerMode === 'raft') return Broker.startRaft(config, logger);
     const pool = new pg.Pool({ connectionString: config.pgUrl, max: 5 });
     pool.on('error', (err) => logger.warn({ err }, 'idle PostgreSQL client error'));
     const redis = new Redis(config.redisUrl, { maxRetriesPerRequest: 2, lazyConnect: true });
@@ -166,13 +221,55 @@ export class Broker {
     broker.highestControllerEpoch = await store.controllerEpoch();
     await broker.loadMetadataFromStore();
     await broker.heartbeat.start();
-    broker.replicas.startIsrChecks(config.replication.lagTimeMaxMs);
-    broker.controller.start();
-    // Compaction only reads committed records, so it works up to each partition's high watermark.
-    logs.cleanableOffset = (topic, partition) => broker.replicas.get(topic, partition)?.highWatermark;
-    logs.startRetention();
-    logger.info({ port: broker.port, dataDir: config.dataDir }, 'broker started');
+    broker.startBackground();
     return broker;
+  }
+
+  /**
+   * Raft mode: no PostgreSQL or Redis. A voter starts its quorum member from its own file; every broker
+   * then heartbeats to the voters and waits for the controller's UpdateMetadata.
+   */
+  private static async startRaft(config: BrokerConfig, logger: Logger): Promise<Broker> {
+    const logs = await LogManager.open(config.dataDir, { config: config.log, logger });
+    const broker = new Broker(config, logger, logs, undefined, undefined, undefined);
+    try {
+      await broker.listen();
+      await broker.metrics.listen(config.host, config.metricsPort);
+      await broker.quorum?.start();
+    } catch (err) {
+      broker.quorum?.stop();
+      await broker.closeNetwork();
+      await logs.close();
+      throw err;
+    }
+    broker.highestControllerEpoch = broker.quorum?.image.controllerEpoch ?? 0;
+    await broker.heartbeat.start();
+    broker.startBackground();
+    return broker;
+  }
+
+  private startBackground(): void {
+    this.replicas.startIsrChecks(this.config.replication.lagTimeMaxMs);
+    this.controller.start();
+    // Compaction only reads committed records, so it works up to each partition's high watermark.
+    this.logs.cleanableOffset = (topic, partition) => this.replicas.get(topic, partition)?.highWatermark;
+    this.logs.startRetention();
+    this.logger.info(
+      { port: this.port, dataDir: this.config.dataDir, controllerMode: this.config.controllerMode },
+      'broker started',
+    );
+  }
+
+  /** The PostgreSQL metadata store (lease mode only). */
+  get store(): MetadataStore {
+    if (!this.metadataStore) throw new Error('This broker runs in Raft mode and has no PostgreSQL store');
+    return this.metadataStore;
+  }
+
+  /** The Redis client (lease mode only). */
+  get redis(): Redis {
+    if (!this.redisClient) throw new Error('This broker runs in Raft mode and has no Redis client');
+    return this.redisClient;
   }
 
   get brokerId(): number {
@@ -383,6 +480,20 @@ export class Broker {
     }
   }
 
+  /** Runs a Raft RPC on this voter; a non-voter or a stopped quorum member answers NOT_CONTROLLER. */
+  private async quorumCall<T extends object>(
+    call: () => Promise<T>,
+    empty: T,
+  ): Promise<T & { errorCode: number }> {
+    if (!this.quorum?.isVoter || this.stopped) return { errorCode: ErrorCode.NOT_CONTROLLER, ...empty };
+    try {
+      return { errorCode: ErrorCode.NONE, ...(await call()) };
+    } catch (err) {
+      this.logger.debug({ err }, 'controller quorum request failed');
+      return { errorCode: ErrorCode.NOT_CONTROLLER, ...empty };
+    }
+  }
+
   private routeToController(
     fn: (c: Controller) => Promise<CreateTopicsResponse>,
   ): Promise<CreateTopicsResponse> {
@@ -447,6 +558,14 @@ export class Broker {
       describeGroups: (req) =>
         this.controller.coordinator?.describeGroups(req.groupIds) ??
         Promise.resolve({ errorCode: ErrorCode.NOT_COORDINATOR, groups: [] }),
+      raftVote: (req) =>
+        this.quorumCall(() => this.quorum!.requestVote(req), { term: 0, voteGranted: false }),
+      raftAppend: (req) =>
+        this.quorumCall(() => this.quorum!.appendEntries(req), { term: 0, success: false, matchIndex: 0 }),
+      raftInstallSnapshot: (req) =>
+        this.quorumCall(() => this.quorum!.installSnapshot(req), { term: 0, matchIndex: 0 }),
+      brokerHeartbeat: (req) =>
+        this.quorum?.recordHeartbeat(req) ?? { errorCode: ErrorCode.NOT_CONTROLLER, controllerId: -1 },
     };
     const requestHandler = createRequestHandler(runtime);
     const handler: RequestHandler = async (request, connection) => {
@@ -501,10 +620,11 @@ export class Broker {
     this.stopped = true;
     await this.heartbeat.stop(true).catch(() => undefined);
     await this.controller.stop();
+    this.quorum?.stop();
     await this.closeNetwork();
     await this.logs.close();
-    await this.redis.quit().catch(() => undefined);
-    await this.pool.end();
+    await this.redisClient?.quit().catch(() => undefined);
+    await this.pool?.end();
     this.logger.info('broker stopped');
   }
 
@@ -516,11 +636,12 @@ export class Broker {
     if (this.stopped) return;
     this.stopped = true;
     this.controller.crash();
+    this.quorum?.stop();
     await this.heartbeat.stop(false);
     await this.closeNetwork();
     await this.logs.close({ clean: false });
-    this.redis.disconnect();
-    await this.pool.end();
+    this.redisClient?.disconnect();
+    await this.pool?.end();
     this.logger.warn('broker crashed (simulated)');
   }
 }

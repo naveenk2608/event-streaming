@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { Redis } from 'ioredis';
 import { SerialQueue, type Logger } from '@tributary/common';
 import {
   ApiKey,
@@ -17,16 +16,9 @@ import {
   type UpdateMetadataRequest,
 } from '@tributary/protocol';
 import { assignReplicas } from './assignment.js';
+import type { ControllerCoordination, ControllerElection, ControllerStore } from './coordination.js';
 import { GroupCoordinator } from './group-coordinator.js';
-import { liveBrokers } from './heartbeat.js';
-import { ControllerLease } from './lease.js';
-import {
-  StaleControllerEpochError,
-  type MetadataStore,
-  type PartitionRow,
-  type TopicRow,
-} from './metadata-store.js';
-import type { RedisKeys } from './redis-keys.js';
+import { StaleControllerEpochError, type PartitionRow, type TopicRow } from './metadata-store.js';
 import { parseTopicConfig } from './topic-config.js';
 
 export interface ControllerTimings {
@@ -57,9 +49,8 @@ export interface BrokerTransport {
 
 export interface ControllerOptions {
   brokerId: number;
-  store: MetadataStore;
-  redis: Redis;
-  keys: RedisKeys;
+  /** The lease (PostgreSQL and Redis) or the Raft controller quorum: see leaseCoordination, RaftCoordination. */
+  coordination: ControllerCoordination;
   transport: BrokerTransport;
   logger: Logger;
   timings?: Partial<ControllerTimings>;
@@ -80,13 +71,25 @@ export interface CreateTopicSpec {
 
 const partitionKey = (topic: string, partition: number): string => `${topic}\u0000${partition}`;
 
+/** A CreateTopics write found the topic already there. */
+export class TopicAlreadyExistsError extends Error {
+  /** The PostgreSQL unique-violation code, so both stores are handled the same way. */
+  readonly code = '23505';
+  constructor(name: string) {
+    super(`Topic ${name} already exists`);
+    this.name = 'TopicAlreadyExistsError';
+  }
+}
+
 /**
- * The controller (docs/PLAN.md, "Cluster metadata and controller"). One broker at a time holds the Redis
- * lease; it makes every metadata write to PostgreSQL under its controller epoch and tells brokers which
- * partitions they lead or follow. Controller work runs one event at a time.
+ * The controller (docs/PLAN.md, "Cluster metadata and controller"). One broker at a time is controller:
+ * the holder of the Redis lease, or the leader of the Raft controller quorum. It makes every metadata write
+ * under its controller epoch and tells brokers which partitions they lead or follow. Controller work runs
+ * one event at a time.
  */
 export class Controller {
-  private readonly lease: ControllerLease;
+  private readonly lease: ControllerElection;
+  private readonly store: ControllerStore;
   private readonly timings: ControllerTimings;
   private readonly queue = new SerialQueue();
   private active = false;
@@ -113,19 +116,20 @@ export class Controller {
 
   constructor(private readonly options: ControllerOptions) {
     this.timings = { ...DEFAULT_CONTROLLER_TIMINGS, ...options.timings };
-    this.lease = new ControllerLease(
-      options.redis,
-      options.keys.controller,
-      String(options.brokerId),
-      this.timings.leaseMs,
-    );
+    this.lease = options.coordination.election;
+    this.store = options.coordination.store;
+  }
+
+  /** 'lease' or 'raft'. */
+  get mode(): 'lease' | 'raft' {
+    return this.options.coordination.mode;
   }
 
   private get log(): Logger {
     return this.options.logger;
   }
 
-  /** True while this broker holds the lease and acts as controller. */
+  /** True while this broker holds the lease (or leads the quorum) and acts as controller. */
   get isActive(): boolean {
     return this.active && this.lease.isHeld();
   }
@@ -151,37 +155,33 @@ export class Controller {
   private async attemptElection(): Promise<void> {
     if (this.stopped || this.active) return;
     try {
-      if (await this.lease.tryAcquire()) {
-        await this.queue.run(() => this.activate());
+      const epoch = await this.lease.tryAcquire();
+      if (epoch !== undefined) {
+        await this.queue.run(() => this.activate(epoch));
         return;
       }
-      // Try again just after the current lease expires, so a dead controller is replaced within one lease.
-      const ttl = await this.lease.keyTtlMs();
-      this.scheduleElection(
-        ttl > 0 && ttl < this.timings.electionIntervalMs ? ttl + 5 : this.timings.electionIntervalMs,
-      );
+      this.scheduleElection(await this.lease.retryDelayMs());
     } catch (err) {
       this.log.warn({ err }, 'controller election attempt failed');
       this.scheduleElection(this.timings.electionIntervalMs);
     }
   }
 
-  private async activate(): Promise<void> {
+  private async activate(epoch: number): Promise<void> {
     if (this.stopped) {
       await this.lease.release().catch(() => undefined);
       return;
     }
     try {
-      this.epoch = await this.options.store.bumpControllerEpoch();
+      this.epoch = epoch;
       this.active = true;
-      this.renewTimer = setInterval(() => void this.renew(), this.timings.leaseRenewMs);
+      this.renewTimer = setInterval(() => void this.renew(), this.lease.renewIntervalMs);
       this.renewTimer.unref();
       this.log.info({ controllerEpoch: this.epoch }, 'became controller');
       this.options.onActiveChange?.(true, this.epoch);
       await this.loadState();
-      const epoch = this.epoch;
       this.groupCoordinator = new GroupCoordinator({
-        store: this.options.store,
+        store: this.store,
         logger: this.log.child({ component: 'group-coordinator' }),
         partitionCount: (topic) => this.topics.get(topic)?.partitionCount,
         controllerEpoch: () => epoch,
@@ -212,7 +212,7 @@ export class Controller {
       if (!(await this.lease.renew())) this.resign('lease lost');
     } catch (err) {
       this.log.warn({ err }, 'lease renewal failed');
-      if (!this.lease.isHeld()) this.resign('lease expired while Redis was unreachable');
+      if (!this.lease.isHeld()) this.resign('lease expired while the coordination service was unreachable');
     }
   }
 
@@ -242,12 +242,11 @@ export class Controller {
   }
 
   private async loadState(): Promise<void> {
-    const brokers = await this.options.store.listBrokers();
+    const { brokers, live } = await this.options.coordination.membership.snapshot();
     this.brokers = new Map(brokers.map((b) => [b.brokerId, b]));
-    const live = await liveBrokers(this.options.redis, this.options.keys, [...this.brokers.keys()]);
-    this.live = new Set(live.keys());
+    this.live = new Set([...live.keys()].filter((id) => this.brokers.has(id)));
     this.incarnations = live;
-    const state = await this.options.store.loadState();
+    const state = await this.store.loadState();
     this.topics = new Map(state.topics.map((t) => [t.name, t]));
     this.partitions = new Map(state.partitions.map((p) => [partitionKey(p.topic, p.partition), p]));
   }
@@ -387,9 +386,7 @@ export class Controller {
       ),
     );
     // Tells admin API instances to push a refresh to dashboards (PLAN.md, "Redis keys").
-    void this.options.redis
-      .publish(this.options.keys.events, JSON.stringify({ type: 'metadata', controllerEpoch: this.epoch }))
-      .catch((err: unknown) => this.log.debug({ err }, 'cluster event publish failed'));
+    this.options.coordination.publish?.({ type: 'metadata', controllerEpoch: this.epoch });
     return new Map(ids.map((id, i) => [id, codes[i] as number]));
   }
 
@@ -421,9 +418,9 @@ export class Controller {
     }
     if (changed.length === 0) return [];
     try {
-      await this.options.store.withControllerEpoch(this.epoch, async (client) => {
+      await this.store.withControllerEpoch(this.epoch, async (client) => {
         for (const c of changed) {
-          if (!(await this.options.store.updatePartition(client, c.row, c.expected))) {
+          if (!(await this.store.updatePartition(client, c.row, c.expected))) {
             throw new Error(
               `Partition epoch of ${c.row.topic}-${c.row.partition} moved underneath the controller`,
             );
@@ -489,9 +486,10 @@ export class Controller {
       this.resign('lease expired');
       return;
     }
-    const brokers = await this.options.store.listBrokers();
+    const { brokers, live: beats } = await this.options.coordination.membership.snapshot();
+    if (!this.active) return;
     this.brokers = new Map(brokers.map((b) => [b.brokerId, b]));
-    const heartbeats = await liveBrokers(this.options.redis, this.options.keys, [...this.brokers.keys()]);
+    const heartbeats = new Map([...beats].filter(([id]) => this.brokers.has(id)));
     const nowLive = new Set(heartbeats.keys());
     // A broker that restarted within one heartbeat TTL never looked dead, but it lost its state: handle it
     // as a failure followed by a startup, as Kafka does with broker epochs.
@@ -582,8 +580,8 @@ export class Controller {
       if (invalid) return reply(ErrorCode.INVALID_REQUEST, row, `invalid ISR ${isr.join(',')}`);
       const next: PartitionRow = { ...row, isr: [...isr], partitionEpoch: row.partitionEpoch + 1 };
       try {
-        await this.options.store.withControllerEpoch(this.epoch, async (client) => {
-          if (!(await this.options.store.updatePartition(client, next, row.partitionEpoch))) {
+        await this.store.withControllerEpoch(this.epoch, async (client) => {
+          if (!(await this.store.updatePartition(client, next, row.partitionEpoch))) {
             throw new Error(
               `Partition epoch of ${row.topic}-${row.partition} moved underneath the controller`,
             );
@@ -619,7 +617,16 @@ export class Controller {
   /** InitProducerId: a fresh producer id at epoch 0 for an idempotent producer. */
   async initProducerId(): Promise<InitProducerIdResponse> {
     if (!this.isActive) return { errorCode: ErrorCode.NOT_CONTROLLER, producerId: -1, producerEpoch: -1 };
-    const producerId = await this.options.store.nextProducerId();
+    let producerId: number;
+    try {
+      producerId = await this.store.nextProducerId();
+    } catch (err) {
+      if (err instanceof StaleControllerEpochError) {
+        this.resign(err.message);
+        return { errorCode: ErrorCode.NOT_CONTROLLER, producerId: -1, producerEpoch: -1 };
+      }
+      throw err;
+    }
     this.log.debug({ producerId }, 'assigned producer id');
     return { errorCode: ErrorCode.NONE, producerId, producerEpoch: 0 };
   }
@@ -693,8 +700,8 @@ export class Controller {
       partitionEpoch: 0,
     }));
     try {
-      await this.options.store.withControllerEpoch(this.epoch, (client) =>
-        this.options.store.insertTopic(client, topic, rows),
+      await this.store.withControllerEpoch(this.epoch, (client) =>
+        this.store.insertTopic(client, topic, rows),
       );
     } catch (err) {
       if (err instanceof StaleControllerEpochError) {
@@ -735,9 +742,7 @@ export class Controller {
           continue;
         }
         try {
-          await this.options.store.withControllerEpoch(this.epoch, (client) =>
-            this.options.store.deleteTopic(client, name),
-          );
+          await this.store.withControllerEpoch(this.epoch, (client) => this.store.deleteTopic(client, name));
         } catch (err) {
           if (err instanceof StaleControllerEpochError) {
             this.log.warn(

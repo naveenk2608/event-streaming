@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { waitFor } from '@tributary/common';
 import { AdminClient, ClusterClient, Consumer, Producer } from '@tributary/client';
-import { startCluster, type TestCluster } from '../helpers/cluster.js';
+import { startCluster, TEST_CONTROLLER_MODE, type TestCluster } from '../helpers/cluster.js';
+
+/**
+ * A three-voter Raft quorum loses its majority when two of three brokers die, as KRaft's would, so in Raft
+ * mode these runs use five brokers, all voters: the partition still loses two of its three replicas while a
+ * majority of voters stays up.
+ */
+const DOUBLE_FAILURE_CLUSTER = TEST_CONTROLLER_MODE === 'raft' ? { brokers: 5, voters: 5 } : { brokers: 3 };
 
 /**
  * The double failure that truncating to the high watermark gets wrong (docs/PLAN.md, "Leader failover"
@@ -27,7 +34,7 @@ describe('follower truncation in a double failure', () => {
 
   async function run(truncation: 'highWatermark' | 'leaderEpoch') {
     tc = await startCluster({
-      brokers: 3,
+      ...DOUBLE_FAILURE_CLUSTER,
       // Long follower polls make the followers' high watermarks lag; a long lag time keeps B in the ISR.
       replication: { truncation, fetchMaxWaitMs: 30_000, lagTimeMaxMs: 60_000 },
     });
