@@ -188,6 +188,12 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
         case ApiKey.Produce: {
           const req = decodeProduceRequest(request.body);
           rt.metrics.recordProduceRequest(req.acks);
+          for (const t of req.topics) {
+            rt.metrics.recordTopicBytesIn(
+              t.topic,
+              t.partitions.reduce((n, p) => n + p.records.length, 0),
+            );
+          }
           const pending = rt.replicas.produce(req);
           if (req.acks === 0) {
             pending.catch((err: unknown) => rt.logger.error({ err }, 'acks=0 produce failed'));
@@ -197,8 +203,17 @@ export function createRequestHandler(rt: BrokerRuntime): RequestHandler {
         }
         case ApiKey.Fetch: {
           const req = decodeFetchRequest(request.body);
-          rt.metrics.recordFetchRequest(req.replicaId === CONSUMER_REPLICA_ID ? 'consumer' : 'replica');
-          return encodeFetchResponse(await rt.replicas.fetch(req));
+          const kind = req.replicaId === CONSUMER_REPLICA_ID ? 'consumer' : 'replica';
+          rt.metrics.recordFetchRequest(kind);
+          const res = await rt.replicas.fetch(req);
+          for (const t of res.topics) {
+            rt.metrics.recordTopicBytesOut(
+              t.topic,
+              kind,
+              t.partitions.reduce((n, p) => n + p.records.length, 0),
+            );
+          }
+          return encodeFetchResponse(res);
         }
         case ApiKey.ListOffsets:
           return encodeJson(listOffsets(rt, request.body));

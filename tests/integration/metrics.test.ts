@@ -53,6 +53,8 @@ describe('broker Prometheus metrics', () => {
     expect(body).toMatch(/trib_fetch_requests_total\{kind="consumer"\} [1-9]\d*/);
     expect(body).toMatch(/trib_bytes_in_total [1-9]\d*/);
     expect(body).toMatch(/trib_bytes_out_total [1-9]\d*/);
+    expect(body).toMatch(/trib_topic_bytes_in_total\{topic="metrics"\} [1-9]\d*/);
+    expect(body).toMatch(/trib_topic_bytes_out_total\{topic="metrics",kind="consumer"\} [1-9]\d*/);
     expect(body).toMatch(/trib_request_duration_seconds_count\{api="Produce"\} [1-9]\d*/);
   });
 
