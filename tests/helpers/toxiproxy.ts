@@ -54,6 +54,14 @@ export class Toxiproxy {
     await this.call('DELETE', `/proxies/${encodeURIComponent(name)}`, undefined, true);
   }
 
+  /**
+   * Disabling a proxy closes its connections and refuses new ones: a clean network partition of that
+   * link. Enabling it again heals the link.
+   */
+  async setEnabled(name: string, enabled: boolean): Promise<void> {
+    await this.call('POST', `/proxies/${encodeURIComponent(name)}`, { enabled });
+  }
+
   async addToxic(proxy: string, toxic: Toxic): Promise<void> {
     await this.call('POST', `/proxies/${encodeURIComponent(proxy)}/toxics`, toxic);
   }

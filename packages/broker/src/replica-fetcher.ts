@@ -23,6 +23,8 @@ export interface ReplicaFetcherOptions {
   truncation: 'leaderEpoch' | 'highWatermark';
   /** Test hook: while it returns true, fetchers finish truncation but do not fetch. */
   holdAfterTruncation?: () => boolean;
+  /** Test hook: the address to dial for a leader, for example a Toxiproxy proxy in front of it. */
+  leaderAddress?: (leader: BrokerInfo) => { host: string; port: number };
 }
 
 interface Assignment {
@@ -126,9 +128,10 @@ export class ReplicaFetcher {
 
   private async connection(): Promise<BrokerConnection> {
     if (this.conn && !this.conn.isClosed) return this.conn;
+    const target = this.options.leaderAddress?.(this.leader) ?? this.leader;
     this.conn = await BrokerConnection.connect({
-      host: this.leader.host,
-      port: this.leader.port,
+      host: target.host,
+      port: target.port,
       clientId: `replica-${this.options.brokerId}`,
       connectTimeoutMs: 3_000,
       requestTimeoutMs: this.options.fetchMaxWaitMs + 10_000,
@@ -287,10 +290,19 @@ export class ReplicaFetcherManager {
   private paused = false;
   /** Test hook: finish truncation but stop before fetching (used to reproduce double failures). */
   holdAfterTruncation = false;
+  /**
+   * Test hook: rewrites the leader address every fetcher dials, so a test can put a proxy between two
+   * brokers and cut or slow that one link. Applies to connections made after it is set.
+   */
+  mapLeaderAddress: ((leader: BrokerInfo) => { host: string; port: number }) | undefined;
   private readonly options: ReplicaFetcherOptions;
 
   constructor(options: ReplicaFetcherOptions) {
-    this.options = { ...options, holdAfterTruncation: () => this.holdAfterTruncation };
+    this.options = {
+      ...options,
+      holdAfterTruncation: () => this.holdAfterTruncation,
+      leaderAddress: (leader) => this.mapLeaderAddress?.(leader) ?? leader,
+    };
   }
 
   /** Whether the fetcher following `key` still has to truncate (undefined when not following it). */
