@@ -20,14 +20,29 @@ export const api = {
   groupLag: (groupId: string) => get<GroupLag[]>(`/groups/${encodeURIComponent(groupId)}/lag`),
 };
 
-/** Live cluster snapshots from GET /events; EventSource reconnects by itself after an error. */
-export function subscribe(onSnapshot: (s: Snapshot) => void, onStatus: (live: boolean) => void): () => void {
+/**
+ * Live cluster snapshots from GET /events. EventSource reconnects by itself after an error, and the admin
+ * API sends a snapshot at least every two seconds, so the dashboard counts as live while snapshots keep
+ * arriving and as disconnected once none has come for `staleAfterMs`, not on every reconnect.
+ */
+export function subscribe(
+  onSnapshot: (s: Snapshot) => void,
+  onStatus: (live: boolean) => void,
+  staleAfterMs = 6_000,
+): () => void {
   const source = new EventSource(`${BASE}/events`);
+  let lastSnapshot = 0;
+  const check = () => onStatus(lastSnapshot > 0 && performance.now() - lastSnapshot < staleAfterMs);
   source.addEventListener('snapshot', (event) => {
+    lastSnapshot = performance.now();
     onStatus(true);
     onSnapshot(JSON.parse((event as MessageEvent<string>).data) as Snapshot);
   });
   source.addEventListener('unavailable', () => onStatus(false));
-  source.onerror = () => onStatus(false);
-  return () => source.close();
+  source.onerror = check;
+  const timer = setInterval(check, 1_000);
+  return () => {
+    clearInterval(timer);
+    source.close();
+  };
 }
