@@ -293,9 +293,11 @@ export class Producer {
         const count = topic.partitions.length;
         if (record.partition !== undefined) {
           if (!topic.partitions.some((p) => p.partition === record.partition)) {
+            // Fresh metadata that still lacks the partition will not change by waiting: topics never gain
+            // partitions here, so fail now instead of retrying until the delivery timeout.
             throw new ProtocolError(
-              ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
-              `${record.topic}-${record.partition}`,
+              attempt > 0 ? ErrorCode.INVALID_REQUEST : ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
+              `${record.topic} has ${count} partition${count === 1 ? '' : 's'}; there is no partition ${record.partition}`,
             );
           }
           return record.partition;

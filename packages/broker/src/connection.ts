@@ -8,6 +8,18 @@ import {
   type FrameBody,
 } from '@tributary/protocol';
 
+const HTTP_BODY = 'This port speaks the Tributary protocol, not HTTP\n';
+const HTTP_REPLY =
+  'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n' +
+  `Content-Length: ${Buffer.byteLength(HTTP_BODY)}\r\nConnection: close\r\n\r\n${HTTP_BODY}`;
+
+/** Recognises the first bytes of an HTTP request or a TLS handshake sent to the broker port. */
+export function foreignProtocol(chunk: Buffer): 'http' | 'tls' | undefined {
+  if (chunk.length >= 3 && chunk[0] === 0x16 && chunk[1] === 0x03) return 'tls';
+  const start = chunk.subarray(0, 8).toString('latin1');
+  return /^(GET|HEAD|POST|PUT|DELETE|OPTIONS|PATCH|CONNECT) /.test(start) ? 'http' : undefined;
+}
+
 /** Handles one request; resolves to the response body, or null when no response is sent (acks=0). */
 export type RequestHandler = (
   request: DecodedRequest,
@@ -39,6 +51,7 @@ export class ClientConnection {
   private writeBlocked = false;
   private paused = false;
   private closed = false;
+  private sawData = false;
   readonly remote: string;
 
   constructor(
@@ -67,11 +80,28 @@ export class ClientConnection {
   }
 
   private onData(chunk: Buffer): void {
+    const first = !this.sawData;
+    this.sawData = true;
     let frames: Buffer[];
     try {
       frames = this.reader.push(chunk);
     } catch (err) {
-      this.options.logger.warn({ err, remote: this.remote }, 'closing connection after a bad frame');
+      const foreign = first ? foreignProtocol(chunk) : undefined;
+      if (foreign) {
+        // Health checks and port scanners speak HTTP or TLS to every open port. They are not clients, so
+        // they get a short answer (an HTTP one where possible) and no warning.
+        this.options.logger.debug(
+          { remote: this.remote, protocol: foreign },
+          'closing a non-Tributary connection',
+        );
+        if (foreign === 'http' && !this.socket.destroyed) {
+          this.socket.end(HTTP_REPLY);
+          this.closed = true;
+          return;
+        }
+      } else {
+        this.options.logger.warn({ err, remote: this.remote }, 'closing connection after a bad frame');
+      }
       this.close();
       return;
     }

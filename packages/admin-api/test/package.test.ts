@@ -10,14 +10,20 @@ const metadata = [
       { partition: 1, errorCode: 0, leader: -1, leaderEpoch: 2, replicas: [2, 3, 1], isr: [] },
       { partition: 0, errorCode: 0, leader: 1, leaderEpoch: 2, replicas: [1, 2, 3], isr: [1, 2] },
     ],
+    config: { 'cleanup.policy': 'compact' },
   },
 ];
 
-/** An AdminClient stand-in: two brokers, one topic with an under-replicated and an offline partition. */
-function fakeAdmin(): AdminClient & { created: unknown[] } {
+/**
+ * An AdminClient stand-in: two live brokers and a stopped third, one topic with an under-replicated and an
+ * offline partition. `reads` counts metadata reads.
+ */
+function fakeAdmin(): AdminClient & { created: unknown[]; reads: { count: number } } {
   const created: unknown[] = [];
+  const reads = { count: 0 };
   return {
     created,
+    reads,
     describeCluster: async () => ({
       controllerId: 1,
       controllerEpoch: 4,
@@ -25,11 +31,17 @@ function fakeAdmin(): AdminClient & { created: unknown[] } {
         { brokerId: 2, host: '127.0.0.1', port: 9092 },
         { brokerId: 1, host: '127.0.0.1', port: 9091 },
       ],
+      offlineBrokers: [{ brokerId: 3, host: '127.0.0.1', port: 9093 }],
     }),
-    describeTopics: async (names?: string[]) =>
-      names
-        ? names.map((n) => metadata.find((t) => t.name === n) ?? { name: n, errorCode: 1, partitions: [] })
-        : metadata,
+    describeTopics: async (names?: string[]) => {
+      reads.count += 1;
+      return names
+        ? names.map(
+            (n) =>
+              metadata.find((t) => t.name === n) ?? { name: n, errorCode: 1, partitions: [], config: {} },
+          )
+        : metadata;
+    },
     listOffset: async (_topic: string, _partition: number, which: 'earliest' | 'latest') =>
       which === 'earliest' ? 3 : 10,
     createTopic: async (topic: unknown) => {
@@ -47,15 +59,19 @@ function fakeAdmin(): AdminClient & { created: unknown[] } {
     ],
     groupLag: async () => [{ topic: 'orders', partition: 0, committed: 7, highWatermark: 10, lag: 3 }],
     close: async () => undefined,
-  } as unknown as AdminClient & { created: unknown[] };
+  } as unknown as AdminClient & { created: unknown[]; reads: { count: number } };
 }
 
-async function withApi(run: (url: string, api: AdminApi) => Promise<void>): Promise<void> {
-  const api = await startAdminApi({ bootstrap: '127.0.0.1:9091', port: 0, admin: fakeAdmin() });
+async function withApi(
+  run: (url: string, api: AdminApi, admin: ReturnType<typeof fakeAdmin>) => Promise<void>,
+  pollIntervalMs?: number,
+): Promise<void> {
+  const admin = fakeAdmin();
+  const api = await startAdminApi({ bootstrap: '127.0.0.1:9091', port: 0, admin, pollIntervalMs });
   try {
     const address = api.app.server.address();
     if (!address || typeof address === 'string') throw new Error('admin API did not listen');
-    await run(`http://127.0.0.1:${address.port}`, api);
+    await run(`http://127.0.0.1:${address.port}`, api, admin);
   } finally {
     await api.close();
   }
@@ -66,7 +82,7 @@ describe('@tributary/admin-api', () => {
     expect(packageName).toBe('@tributary/admin-api');
   });
 
-  it('serves brokers with the controller marked, and topics with health counts', async () => {
+  it('serves brokers with the controller marked and a stopped one as down, and topics with their config', async () => {
     await withApi(async (url) => {
       expect(await (await fetch(`${url}/health`)).json()).toEqual({ ok: true });
       expect(await (await fetch(`${url}/brokers`)).json()).toEqual({
@@ -75,10 +91,22 @@ describe('@tributary/admin-api', () => {
         brokers: [
           { brokerId: 1, host: '127.0.0.1', port: 9091, controller: true, live: true },
           { brokerId: 2, host: '127.0.0.1', port: 9092, controller: false, live: true },
+          { brokerId: 3, host: '127.0.0.1', port: 9093, controller: false, live: false },
         ],
       });
       expect(await (await fetch(`${url}/topics`)).json()).toEqual([
-        { name: 'orders', partitions: 2, replicationFactor: 3, config: {}, underReplicated: 1, offline: 1 },
+        {
+          name: 'orders',
+          partitions: 2,
+          replicationFactor: 3,
+          config: { 'cleanup.policy': 'compact' },
+          underReplicated: 1,
+          offline: 1,
+          placement: [
+            { partition: 0, leader: 1, replicas: [1, 2, 3], isr: [1, 2] },
+            { partition: 1, leader: -1, replicas: [2, 3, 1], isr: [] },
+          ],
+        },
       ]);
     });
   });
@@ -161,7 +189,7 @@ describe('@tributary/admin-api', () => {
         groups: unknown[];
       };
       expect(data.cluster).toMatchObject({ underReplicated: 1, offline: 1 });
-      expect(data.cluster.brokers).toHaveLength(2);
+      expect(data.cluster.brokers).toHaveLength(3);
       expect(data.groups).toHaveLength(1);
     });
   });
@@ -173,5 +201,26 @@ describe('@tributary/admin-api', () => {
     expect(decodeBytes(Buffer.from('{not json'))).toEqual({ encoding: 'utf8', data: '{not json' });
     expect(decodeBytes(Buffer.from([0xff, 0x00, 0x01]))).toEqual({ encoding: 'base64', data: '/wAB' });
     expect(decodeBytes(Buffer.from([0x01, 0x02]))).toEqual({ encoding: 'base64', data: 'AQI=' });
+  });
+
+  it('reads the cluster once per tick however many event streams are open', async () => {
+    await withApi(async (url, _api, admin) => {
+      const firstSnapshot = async (signal: AbortSignal): Promise<string> => {
+        const reader = (await fetch(`${url}/events`, { signal })).body!.getReader();
+        let text = '';
+        while (!text.includes('\n\n')) text += new TextDecoder().decode((await reader.read()).value);
+        return text;
+      };
+      const controller = new AbortController();
+      const streams = await Promise.all([1, 2, 3, 4].map(() => firstSnapshot(controller.signal)));
+      expect(streams.every((t) => t.startsWith('event: snapshot'))).toBe(true);
+      const before = admin.reads.count;
+      await new Promise((r) => setTimeout(r, 450)); // about four ticks of 100 ms
+      const perTick = (admin.reads.count - before) / 4;
+      controller.abort();
+      // One describeTopics per tick for all four streams, not one per stream.
+      expect(perTick).toBeGreaterThan(0);
+      expect(perTick).toBeLessThanOrEqual(1.5);
+    }, 100);
   });
 });

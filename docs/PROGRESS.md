@@ -4,6 +4,16 @@
 
 - **Current phase:** All ten phases are complete apart from the checks that only CI can run (see Known issues). Phase 9 runs the controller on an embedded Raft quorum when a broker sets `controllerMode=raft`; lease mode (PostgreSQL and Redis) is still the default.
 - **Next step:** Run the container chaos suite with the brokers in Raft mode (add `TRIB_CONTROLLER_MODE=raft` and the voter list to `tests/chaos` and the Compose cluster). If it passes repeatedly, make Raft mode the default and decide whether to keep lease mode (ADR 0006).
+- **Review after Phase 10 (fixes and dashboard):**
+  - A stopped broker vanished from the admin API and dashboard in Raft mode. The controller now sends registered brokers that are down in Metadata (`offlineBrokers`), and the admin API and `trib brokers` show them as down. Tested in `tests/integration/raft-operations.test.ts`.
+  - Topic config was empty in the admin API and dashboard without PostgreSQL. Metadata now carries each topic's config, so `/topics`, the topic page and `trib topics describe` show it in both modes.
+  - A broker logged a "bad frame" warning and left the connection hanging when something spoke HTTP or TLS to its port (a hosting health check, a browser). It now answers HTTP with a 400 that names the protocol, closes TLS, and logs at debug (`packages/broker/test/connection.test.ts`).
+  - Every open dashboard polled the cluster on its own timer, and each snapshot read metadata twice. One loop now reads the cluster once per tick for all `/events` streams (`packages/admin-api/test/package.test.ts`).
+  - The producer retried a record for a partition the topic does not have until the delivery timeout (about 4.5 s with the CLI defaults). It now fails after one metadata refresh with the partition count in the message (`packages/client/test/producer.test.ts`).
+  - Admin calls failed with NOT_CONTROLLER within a few milliseconds of a controller change, because all retries ran in the same instant. They now back off for about 3.5 s in all (`packages/client/test/admin.test.ts`).
+  - The CLI took `--partitions abc` or `--partition -1` and failed later with a bare error code; numeric options are now checked up front. NOT_ENOUGH_REPLICAS now names the partition and its in-sync replicas.
+  - New: `POST /topics/:name/messages` (one record with acks=all), `trib brokers`, topic config in `trib topics describe`, and each topic's replica placement in the admin API snapshot.
+  - Dashboard rebuilt: a light and a dark theme from one set of tokens, tables before cards, a replica map (partitions by brokers), loading, empty and error states for every region, labelled row blocks on phones, creating and deleting topics, sending a test record, and the message browser's position in the URL. Forms keep their input while live snapshots redraw the data around them. The two escaping bugs in the message browser (an error escaped twice, and a page that broke on a timestamp out of range) are gone. Playwright covers 10 cases.
 - **Done so far (Phase 9, complete):**
   - `packages/controller/src/raft.ts`: pre-votes, check-quorum, snapshots with InstallSnapshot, `propose()` that resolves with the apply result once committed (and rejects on leadership loss or a stale expected term), batched AppendEntries, and persistence only when state changed.
   - `packages/controller/src/metadata-image.ts`: the replicated state machine (brokers, topics, partitions, committed offsets, group generations, producer ids). Batches apply all or nothing and check each partition epoch; commands from an epoch older than the newest LeaderChange are refused.
@@ -55,9 +65,8 @@
 
 ### Known issues
 
-- Checks that need CI and could not run in the environment used on 2026-12-23: the Playwright dashboard tests (no browser download there), the Compose job (image builds there had no registry access) and the container chaos suite (`gh workflow run CI --ref <branch>`). Everything else, including all 64 integration tests with Toxiproxy, passed locally.
+- Checks that need CI and could not run in the environment used on 2026-12-25: the Compose job (image builds there had no registry access) and the container chaos suite (`gh workflow run CI --ref <branch>`). The Playwright dashboard tests passed locally against Chrome for Testing's headless shell.
 - The container chaos suite has not run with the brokers in Raft mode yet (see Next step).
-- In Raft mode the admin API reads only through the brokers (`TRIB_ADMIN_USE_STORES=false`), so a stopped broker disappears from `/brokers` instead of showing as down.
 - Pause-based chaos tests (paused controller, paused follower) use `docker pause` on brokers running in containers and run in GitHub Actions on Linux, because Windows has no SIGSTOP (ADR 0003).
 
 ## Phases
@@ -95,7 +104,7 @@
 - [ ] **Phase 7: Operations**
   - [x] Stopping a broker shows up on the dashboard and in Grafana within seconds and clears after a restart (checked live with Prometheus and Grafana; `tests/integration/admin-api.test.ts`)
   - [x] The under-replicated panels light up too (once Phase 4 exists) (`tests/integration/metrics.test.ts`)
-  - [ ] Playwright tests pass for every dashboard page (written for all four pages; waiting on CI)
+  - [ ] Playwright tests pass for every dashboard page (10 pass locally on 2026-12-25; waiting on CI)
 - [ ] **Phase 8: Hardening and showcase**
   - [ ] CI is green (waiting on the pull request's run)
   - [ ] The chaos suite passes on repeated seeded runs (in-process suites pass repeatedly; the container matrix runs on workflow-dispatch)

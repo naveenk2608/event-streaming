@@ -51,6 +51,8 @@ export const topicMetadataSchema = z.object({
   name: z.string(),
   errorCode,
   partitions: z.array(partitionMetadataSchema),
+  /** The topic's own settings (retention, cleanup policy and so on); empty for an unknown topic. */
+  config: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
 });
 export type TopicMetadata = z.output<typeof topicMetadataSchema>;
 
@@ -61,6 +63,8 @@ export const metadataResponseSchema = z.object({
   controllerEpoch: int,
   brokers: z.array(brokerInfoSchema),
   topics: z.array(topicMetadataSchema),
+  /** Registered brokers that are not alive right now, so tools can show them as down. */
+  offlineBrokers: z.array(brokerInfoSchema).default([]),
 });
 export type MetadataResponse = z.output<typeof metadataResponseSchema>;
 
@@ -182,6 +186,8 @@ export const updateMetadataRequestSchema = z.object({
   controllerEpoch: int,
   /** Live brokers. */
   brokers: z.array(brokerInfoSchema),
+  /** Registered brokers that are not alive. */
+  offlineBrokers: z.array(brokerInfoSchema).default([]),
   topics: z.array(
     z.object({
       name: z.string(),

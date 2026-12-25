@@ -1,6 +1,6 @@
 # Tributary
 
-Tributary is a Kafka-style distributed event streaming platform written in TypeScript. It provides partitioned logs, a broker controller, leader/follower replication, consumer groups, batching and idempotent producers, and local operations tooling.
+Tributary is a Kafka-style event streaming platform written in TypeScript: partitioned logs on disk, leader and follower replication with an in-sync replica set, a controller that runs either on a Redis lease with PostgreSQL or on its own Raft quorum, consumer groups, batching idempotent producers, log compaction, a CLI and a live dashboard.
 
 ## Quick start
 
@@ -21,7 +21,14 @@ Open:
 - Admin API: http://127.0.0.1:8080/health
 - Broker metrics: http://127.0.0.1:9401/metrics, http://127.0.0.1:9402/metrics, http://127.0.0.1:9403/metrics
 
-The dashboard has four pages: the cluster overview, topic detail, consumer groups with lag, and a message browser. Stop a broker (`docker stop tributary-broker-2-1`) and it shows as down on the dashboard and in Grafana within seconds, with its partitions under-replicated; start it again and both clear.
+The dashboard shows:
+
+- **Cluster overview:** brokers, the controller, under-replicated and offline partitions, and a replica map with one row per partition and one column per broker. Topics can be created here.
+- **Topic detail:** leader, replicas, in-sync replicas, offsets and records per second for each partition, the topic's config, and a delete button that asks twice.
+- **Consumer groups:** members, their assignment, and lag per partition with a line of recent total lag.
+- **Message browser:** reads any partition from any offset and decodes JSON and text. It can send a test record, and its position is in the URL, so a view can be bookmarked.
+
+Stop a broker (`docker stop tributary-broker-2-1`) and it shows as down on the dashboard and in Grafana within seconds, with its partitions under-replicated; start it again and both clear. This works in Raft mode too, where the admin API has no PostgreSQL to read.
 
 Stop and remove the demo stack:
 
@@ -47,7 +54,7 @@ flowchart LR
   Dashboard --> AdminAPI
 ```
 
-The brokers hold partition logs and perform replication. PostgreSQL stores durable cluster metadata and committed consumer offsets. Redis provides controller leases and broker heartbeats. Prometheus scrapes broker metrics; Grafana renders availability and replication health. The dashboard reads cluster/topic state from the Fastify admin API.
+The brokers hold the partition logs and replicate them. PostgreSQL keeps cluster metadata and committed consumer offsets, and Redis holds the controller lease and broker heartbeats (Raft mode needs neither). Prometheus scrapes the brokers and Grafana graphs availability and replication health. The dashboard reads everything through the Fastify admin API.
 
 ## Raft controller mode
 
@@ -87,4 +94,7 @@ npm run trib -- topics
 npm run trib -- topics create orders --partitions 3 --replication-factor 3
 npm run trib -- produce orders --partition 0 --value hello
 npm run trib -- consume orders --partition 0 --from earliest --max-messages 10
+npm run trib -- brokers
 ```
+
+`trib topics describe` prints each topic's config, and `trib brokers` lists every registered broker as controller, up or down.
