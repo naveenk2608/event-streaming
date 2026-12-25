@@ -25,6 +25,14 @@ export interface Topic {
   config: Record<string, unknown>;
   underReplicated: number;
   offline: number;
+  placement: Placement[];
+}
+
+export interface Placement {
+  partition: number;
+  leader: number;
+  replicas: number[];
+  isr: number[];
 }
 
 export interface Partition {
@@ -70,6 +78,12 @@ export interface Message {
   key: DecodedBytes | null;
   value: DecodedBytes | null;
   headers: { key: string; value: DecodedBytes | null }[];
+}
+
+export interface RecordMetadata {
+  topic: string;
+  partition: number;
+  offset: number;
 }
 
 export interface Snapshot {

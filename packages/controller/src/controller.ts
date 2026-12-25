@@ -296,6 +296,9 @@ export class Controller {
       controllerId: this.options.brokerId,
       controllerEpoch: this.epoch,
       brokers: this.liveBrokerInfos(),
+      offlineBrokers: [...this.brokers.values()]
+        .filter((b) => !this.live.has(b.brokerId))
+        .sort((a, b) => a.brokerId - b.brokerId),
       topics: [...this.topics.values()].map((t) => ({
         name: t.name,
         topicId: t.topicId,

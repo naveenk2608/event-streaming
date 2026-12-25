@@ -1,23 +1,59 @@
-import type { Group, GroupLag, Message, Partition, Snapshot, Topic } from './types.js';
+import type { Group, GroupLag, Message, Partition, RecordMetadata, Snapshot, Topic } from './types.js';
 
 /** The dashboard reaches the admin API under /api (Vite and nginx proxy it and drop the prefix). */
 const BASE = '/api';
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE}${path}`);
-  if (!res.ok) throw new Error(`${path}: ${res.status}`);
-  return (await res.json()) as T;
+/** The admin API answers errors as { error: string | string[] }; this turns that into one readable line. */
+async function errorText(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as { error?: unknown };
+    if (Array.isArray(body.error)) return body.error.join('; ');
+    if (typeof body.error === 'string') return body.error;
+  } catch {
+    // not JSON; fall back to the status line
+  }
+  return `${res.status} ${res.statusText}`.trim();
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (res.status === 204 ? undefined : await res.json()) as T;
+}
+
+const topicPath = (topic: string) => `/topics/${encodeURIComponent(topic)}`;
+
+export interface NewTopic {
+  name: string;
+  partitions: number;
+  replicationFactor: number;
+  config: Record<string, string>;
+}
+
+export interface NewRecord {
+  key: string | null;
+  value: string;
+  partition?: number;
 }
 
 export const api = {
-  topics: () => get<Topic[]>('/topics'),
-  partitions: (topic: string) => get<Partition[]>(`/topics/${encodeURIComponent(topic)}/partitions`),
+  topics: () => request<Topic[]>('GET', '/topics'),
+  createTopic: (topic: NewTopic) => request<{ name: string }>('POST', '/topics', topic),
+  deleteTopic: (topic: string) => request<void>('DELETE', topicPath(topic)),
+  partitions: (topic: string) => request<Partition[]>('GET', `${topicPath(topic)}/partitions`),
   messages: (topic: string, partition: number, offset: number, limit: number) =>
-    get<Message[]>(
-      `/topics/${encodeURIComponent(topic)}/messages?partition=${partition}&offset=${offset}&limit=${limit}`,
+    request<Message[]>(
+      'GET',
+      `${topicPath(topic)}/messages?partition=${partition}&offset=${offset}&limit=${limit}`,
     ),
-  groups: () => get<Group[]>('/groups'),
-  groupLag: (groupId: string) => get<GroupLag[]>(`/groups/${encodeURIComponent(groupId)}/lag`),
+  produce: (topic: string, record: NewRecord) =>
+    request<RecordMetadata>('POST', `${topicPath(topic)}/messages`, record),
+  groups: () => request<Group[]>('GET', '/groups'),
+  groupLag: (groupId: string) => request<GroupLag[]>('GET', `/groups/${encodeURIComponent(groupId)}/lag`),
 };
 
 /**

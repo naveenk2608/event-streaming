@@ -13,12 +13,14 @@ export interface MetadataSnapshot {
   controllerId: number;
   controllerEpoch: number;
   brokers: BrokerInfo[];
+  /** Registered brokers that are not alive. */
+  offlineBrokers?: BrokerInfo[];
   topics: CachedTopic[];
 }
 
 /**
- * Every broker keeps the full cluster metadata in memory so it can answer any Metadata request. In Phase 2
- * the broker fills it from local metadata; from Phase 3 the controller's UpdateMetadata requests do.
+ * Every broker keeps the full cluster metadata in memory so it can answer any Metadata request. The
+ * controller's UpdateMetadata requests fill it.
  */
 export class MetadataCache {
   private snapshot: MetadataSnapshot = { controllerId: -1, controllerEpoch: -1, brokers: [], topics: [] };
@@ -39,6 +41,10 @@ export class MetadataCache {
 
   brokers(): BrokerInfo[] {
     return this.snapshot.brokers;
+  }
+
+  offlineBrokers(): BrokerInfo[] {
+    return this.snapshot.offlineBrokers ?? [];
   }
 
   topics(): CachedTopic[] {

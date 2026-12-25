@@ -135,10 +135,14 @@ export class ReplicaManager {
         if (error !== ErrorCode.NONE) return Promise.resolve(fail(error));
         const partition = this.get(t.topic, pd.partition) as Partition;
         if (req.acks === -1 && !partition.hasEnoughInsyncReplicas()) {
-          const isr = partition.currentState.isr.join(',');
+          const isr = partition.currentState.isr;
           const min = partition.effectiveMinInsyncReplicas;
           return Promise.resolve(
-            fail(ErrorCode.NOT_ENOUGH_REPLICAS, 'ISR ' + isr + ' is smaller than min.insync.replicas ' + min),
+            fail(
+              ErrorCode.NOT_ENOUGH_REPLICAS,
+              `${t.topic}-${pd.partition} has ${isr.length} in-sync replica(s) (broker ${isr.join(', ')}); ` +
+                `acks=all needs min.insync.replicas=${min}`,
+            ),
           );
         }
         let append;

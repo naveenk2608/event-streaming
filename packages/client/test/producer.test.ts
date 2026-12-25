@@ -57,10 +57,12 @@ class FakeCluster extends ClusterClient {
       controllerId: 1,
       controllerEpoch: 1,
       brokers: [1, 2].map((brokerId) => ({ brokerId, host: '127.0.0.1', port: brokerId })),
+      offlineBrokers: [],
       topics: [
         {
           name: 't',
           errorCode: ErrorCode.NONE,
+          config: {},
           partitions: leaders.map((leader, partition) => ({
             partition,
             errorCode: ErrorCode.NONE,
@@ -211,6 +213,15 @@ describe('Producer batching', () => {
     expect((await first).offset).toBe(0);
     expect(await second).toMatchObject({ partition: 1, offset: 0 });
     expect(producer.bufferedBytes).toBe(0);
+  });
+
+  it('fails at once for a partition the topic does not have, instead of retrying until the timeout', async () => {
+    const producer = new Producer(new FakeCluster([1]), { acks: 1, deliveryTimeoutMs: 30_000 });
+    const started = Date.now();
+    const err = await producer.send({ topic: 't', partition: 5, value: 'x' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtocolError);
+    expect((err as ProtocolError).message).toContain('t has 1 partition; there is no partition 5');
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 
   it('rejects a record larger than buffer.memory', async () => {

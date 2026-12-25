@@ -1,3 +1,4 @@
+import { delay } from '@tributary/common';
 import {
   ApiKey,
   createTopicsResponseSchema,
@@ -36,7 +37,10 @@ export interface GroupLag {
 export interface ClusterDescription {
   controllerId: number;
   controllerEpoch: number;
+  /** Live brokers. */
   brokers: BrokerInfo[];
+  /** Registered brokers that are not alive right now. */
+  offlineBrokers: BrokerInfo[];
 }
 
 /** Topic administration and cluster inspection. */
@@ -53,10 +57,13 @@ export class AdminClient {
     apiKey: number,
     body: unknown,
     parse: (b: Buffer) => T,
-    retries = 3,
+    retries = 6,
   ): Promise<T> {
     let lastError: unknown;
     for (let attempt = 0; attempt <= retries; attempt++) {
+      // Brokers learn about a new controller a moment after it is elected, so back off between tries
+      // rather than spending every retry in the same instant (about 3.5 s in all by default).
+      if (attempt > 0) await delay(Math.min(1_000, 100 * 2 ** (attempt - 1)));
       try {
         const res = parse(await this.cluster.sendToController(apiKey, encodeJson(body)));
         const top = (res as { errorCode: number }).errorCode;
@@ -116,13 +123,19 @@ export class AdminClient {
           name,
           errorCode: ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
           partitions: [],
+          config: {},
         },
     );
   }
 
   async describeCluster(): Promise<ClusterDescription> {
     const meta = await this.cluster.refreshMetadata();
-    return { controllerId: meta.controllerId, controllerEpoch: meta.controllerEpoch, brokers: meta.brokers };
+    return {
+      controllerId: meta.controllerId,
+      controllerEpoch: meta.controllerEpoch,
+      brokers: meta.brokers,
+      offlineBrokers: meta.offlineBrokers,
+    };
   }
 
   /** The earliest offset, or the latest (the high watermark), of one partition. */

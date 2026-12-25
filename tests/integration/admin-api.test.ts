@@ -88,8 +88,13 @@ describe.skipIf(TEST_CONTROLLER_MODE === 'raft')('admin API against a live clust
           config: { 'retention.ms': 60000 },
           underReplicated: 0,
           offline: 0,
+          placement: [
+            expect.objectContaining({ partition: 0, replicas: expect.any(Array) }),
+            expect.objectContaining({ partition: 1, replicas: expect.any(Array) }),
+          ],
         },
       ]);
+      expect(topics[0]!.placement.every((p) => p.replicas.length === 3 && p.isr.length === 3)).toBe(true);
 
       const client = new ClusterClient({ bootstrap: tc!.bootstrap });
       closers.push(() => client.close());

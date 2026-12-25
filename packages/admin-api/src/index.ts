@@ -1,5 +1,5 @@
 import { createLogger, type Logger } from '@tributary/common';
-import { AdminClient, type ClusterClientOptions } from '@tributary/client';
+import { AdminClient, Producer, type ClusterClientOptions } from '@tributary/client';
 import { ErrorCode, ProtocolError } from '@tributary/protocol';
 import { Gauge, Registry } from '@prometheus-io/client';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
@@ -54,6 +54,14 @@ const createTopicBody = z.object({
   config: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
 });
 
+const produceBody = z.object({
+  key: z.string().max(10_000).nullable().default(null),
+  value: z.string().max(1_000_000).nullable(),
+  /** Omitted: the producer's partitioner picks one (by key, or sticky for keyless records). */
+  partition: z.number().int().min(0).optional(),
+  headers: z.record(z.string(), z.string()).default({}),
+});
+
 const messagesQuery = z.object({
   partition: z.coerce.number().int().min(0),
   offset: z.coerce.number().int().min(0).default(0),
@@ -91,7 +99,7 @@ export async function startAdminApi(options: AdminApiOptions): Promise<AdminApi>
   const app = Fastify({ logger: false });
   const admin = options.admin ?? new AdminClient({ bootstrap: options.bootstrap });
   const view = new ClusterView(admin, options.configSource);
-  const streams = new Map<() => void, () => void>();
+  const streams = new Map<(frame: string) => void, () => void>();
   let closed = false;
 
   // Consumer lag, computed on every scrape (PLAN.md, "Metrics": exported by the admin API).
@@ -140,6 +148,7 @@ export async function startAdminApi(options: AdminApiOptions): Promise<AdminApi>
     try {
       const body = createTopicBody.parse(request.body);
       await admin.createTopic(body);
+      refresh();
       return await reply.code(201).send({ name: body.name });
     } catch (err) {
       return sendError(reply, err);
@@ -152,6 +161,7 @@ export async function startAdminApi(options: AdminApiOptions): Promise<AdminApi>
       const [result] = await admin.deleteTopics([name]);
       const code = (result?.errorCode ?? ErrorCode.UNKNOWN_TOPIC_OR_PARTITION) as ErrorCode;
       if (code !== ErrorCode.NONE) throw new ProtocolError(code, result?.errorMessage ?? name);
+      refresh();
       return await reply.code(204).send();
     } catch (err) {
       return sendError(reply, err);
@@ -184,6 +194,28 @@ export async function startAdminApi(options: AdminApiOptions): Promise<AdminApi>
     }
   });
 
+  // Produces one record with acks=all, for trying a topic out from the dashboard.
+  let producer: Producer | undefined;
+  app.post('/topics/:name/messages', async (request, reply) => {
+    try {
+      const { name } = request.params as { name: string };
+      const body = produceBody.parse(request.body);
+      if (!(await view.topic(name))) return await reply.code(404).send({ error: `unknown topic ${name}` });
+      producer ??= new Producer(admin.cluster, { acks: 'all', deliveryTimeoutMs: 10_000 });
+      const meta = await producer.send({
+        topic: name,
+        key: body.key,
+        value: body.value,
+        partition: body.partition,
+        headers: body.headers,
+      });
+      refresh();
+      return await reply.code(201).send(meta);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
   app.get('/groups', async (_request, reply) => {
     try {
       return await view.groups();
@@ -201,6 +233,42 @@ export async function startAdminApi(options: AdminApiOptions): Promise<AdminApi>
     }
   });
 
+  // One snapshot loop serves every open event stream: each tick reads the cluster once and sends the same
+  // snapshot to all of them, and the loop runs only while someone is listening.
+  const listeners = new Set<(frame: string) => void>();
+  let lastFrame: { at: number; frame: string } | undefined;
+  let collecting = false;
+  let again = false;
+  let timer: NodeJS.Timeout | undefined;
+  const pollIntervalMs = options.pollIntervalMs ?? 2_000;
+  const broadcast = async (): Promise<void> => {
+    if (collecting) {
+      again = true;
+      return;
+    }
+    collecting = true;
+    let frame: string;
+    try {
+      const at = Date.now();
+      frame = `event: snapshot\ndata: ${JSON.stringify({ at, ...(await view.snapshot()) })}\n\n`;
+      lastFrame = { at, frame };
+    } catch (err) {
+      logger.warn({ err }, 'failed to collect admin API snapshot');
+      frame = `event: unavailable\ndata: ${JSON.stringify({ at: Date.now() })}\n\n`;
+      lastFrame = undefined;
+    } finally {
+      collecting = false;
+    }
+    for (const listener of listeners) listener(frame);
+    if (again) {
+      again = false;
+      void broadcast();
+    }
+  };
+  const refresh = (): void => {
+    if (listeners.size > 0) void broadcast();
+  };
+
   app.get('/events', (request, reply) => {
     reply.hijack();
     const res = reply.raw;
@@ -208,48 +276,33 @@ export async function startAdminApi(options: AdminApiOptions): Promise<AdminApi>
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
       connection: 'keep-alive',
+      'x-accel-buffering': 'no',
     });
-    let sending = false;
-    let again = false;
-    const send = async (): Promise<void> => {
-      if (sending) {
-        again = true;
-        return;
-      }
-      sending = true;
-      try {
-        const [cluster, topics, groups] = await Promise.all([view.summary(), view.topics(), view.groups()]);
-        if (!res.destroyed) {
-          res.write(
-            `event: snapshot\ndata: ${JSON.stringify({ at: Date.now(), cluster, topics, groups })}\n\n`,
-          );
-        }
-      } catch (err) {
-        logger.warn({ err }, 'failed to collect admin API snapshot');
-        if (!res.destroyed) res.write(`event: unavailable\ndata: ${JSON.stringify({ at: Date.now() })}\n\n`);
-      } finally {
-        sending = false;
-        if (again && !res.destroyed) {
-          again = false;
-          void send();
-        }
-      }
+    const listener = (frame: string): void => {
+      if (!res.destroyed) res.write(frame);
     };
-    const refresh = () => void send();
-    const timer = setInterval(refresh, options.pollIntervalMs ?? 2_000);
-    const stop = () => {
-      clearInterval(timer);
-      streams.delete(refresh);
+    listeners.add(listener);
+    if (!timer) {
+      timer = setInterval(refresh, pollIntervalMs);
+      timer.unref();
+    }
+    const stop = (): void => {
+      streams.delete(listener);
+      if (!listeners.delete(listener)) return;
+      if (listeners.size === 0 && timer) {
+        clearInterval(timer);
+        timer = undefined;
+      }
       if (!res.destroyed) res.end();
     };
-    streams.set(refresh, stop);
+    streams.set(listener, stop);
     request.raw.on('close', stop);
-    void send();
+    // A new stream gets the latest snapshot at once when it is fresh, and otherwise asks for one.
+    if (lastFrame && Date.now() - lastFrame.at < pollIntervalMs) listener(lastFrame.frame);
+    else void broadcast();
   });
 
-  const unsubscribe = await options.events?.subscribe(() => {
-    for (const refresh of streams.keys()) refresh();
-  });
+  const unsubscribe = await options.events?.subscribe(refresh);
 
   await app.listen({ host: options.host ?? '0.0.0.0', port: options.port ?? 8080 });
 
@@ -262,6 +315,7 @@ export async function startAdminApi(options: AdminApiOptions): Promise<AdminApi>
       await unsubscribe?.();
       for (const stop of [...streams.values()]) stop();
       await app.close();
+      await producer?.close().catch(() => undefined);
       await admin.close();
     },
   };
