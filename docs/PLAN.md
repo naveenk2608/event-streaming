@@ -439,7 +439,7 @@ trib bench produce --topic orders --records 1000000 --size 1024 --acks all
 
 ### Admin API
 
-The admin API is its own small Fastify service. It sends topic changes to the controller through AdminClient, reads live metadata through Metadata, committed offsets through OffsetFetch and groups through DescribeGroups, and gets each partition's log start offset and HW with ListOffsets. From PostgreSQL it reads topic config and the registered brokers, so a broker that stopped shows as down rather than vanishing. It subscribes to `trib:events`, which the controller publishes after every metadata push, and sends each `/events` client a fresh snapshot on every event and every two seconds.
+The admin API is its own small Fastify service. It sends topic changes to the controller through AdminClient, reads live metadata through Metadata, committed offsets through OffsetFetch and groups through DescribeGroups, and gets each partition's log start offset and HW with ListOffsets. Topic config and the registered brokers that are down come in the brokers' Metadata answers, so a stopped broker shows as down rather than vanishing in either controller mode; in lease mode it also reads both from PostgreSQL. It subscribes to `trib:events`, which the controller publishes after every metadata push, and sends a fresh snapshot to every `/events` client on each event and every two seconds. One read of the cluster serves all open streams.
 
 | Method | Path | Returns |
 | --- | --- | --- |
@@ -449,6 +449,7 @@ The admin API is its own small Fastify service. It sends topic changes to the co
 | DELETE | /topics/:name | Deletes a topic |
 | GET | /topics/:name/partitions | Leader, replicas, ISR, log start offset and HW per partition |
 | GET | /topics/:name/messages | Records from `?partition=&offset=&limit=`, decoded as JSON or UTF-8 when possible |
+| POST | /topics/:name/messages | Writes one record from `{key, value, partition?, headers?}` with acks=all and returns its partition and offset |
 | GET | /groups | Groups with state, generation and members |
 | GET | /groups/:id/lag | Committed offset, HW and lag per partition |
 | GET | /events | Server-sent events stream of cluster changes |
@@ -456,7 +457,7 @@ The admin API is its own small Fastify service. It sends topic changes to the co
 
 ### Dashboard
 
-The dashboard has four pages: cluster overview (brokers, controller, under-replicated and offline partitions), topic detail (partitions with leader, ISR, log start offset and HW, and records in per second from how fast each HW moves), consumer groups (members, assignment, lag over time) and a message browser. Bytes in and out per topic are graphed in Grafana, which already scrapes the brokers. It updates live from `/events`, and Playwright tests cover each page. It calls the admin API under `/api`, which the Vite dev server and the nginx image proxy with the prefix removed.
+The dashboard has four pages: cluster overview (brokers, controller, under-replicated and offline partitions, a replica map of partitions by broker, and a form to create a topic), topic detail (partitions with leader, ISR, log start offset and HW, and records in per second from how fast each HW moves), consumer groups (members, assignment, lag over time) and a message browser that keeps its position in the URL and can send a test record. Topic detail can also delete the topic, after a second confirmation. Bytes in and out per topic are graphed in Grafana, which already scrapes the brokers. It updates live from `/events`, and Playwright tests cover each page. It calls the admin API under `/api`, which the Vite dev server and the nginx image proxy with the prefix removed.
 
 ### Metrics
 
