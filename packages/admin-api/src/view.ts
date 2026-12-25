@@ -4,8 +4,9 @@ import type { MetadataStore } from '@tributary/controller';
 import type { DescribedGroup, TopicMetadata } from '@tributary/protocol';
 
 /**
- * What the admin API reads from PostgreSQL: topic config, and every registered broker, so a stopped broker
- * shows as down instead of vanishing. Optional; without it only live brokers and no config are reported.
+ * What the admin API can read from PostgreSQL in lease mode: topic config and every registered broker.
+ * Optional: the brokers' Metadata answers carry topic config and the registered brokers that are down too,
+ * which is all a Raft-mode cluster offers.
  */
 export type TopicConfigSource = Pick<MetadataStore, 'loadState' | 'listBrokers'>;
 
@@ -31,6 +32,15 @@ export interface TopicView {
   config: Record<string, unknown>;
   underReplicated: number;
   offline: number;
+  /** Where each partition's replicas live, for the dashboard's replica map. */
+  placement: PlacementView[];
+}
+
+export interface PlacementView {
+  partition: number;
+  leader: number;
+  replicas: number[];
+  isr: number[];
 }
 
 export interface PartitionView {
@@ -95,6 +105,38 @@ export function decodeBytes(bytes: Buffer | null): DecodedBytes | null {
   return { encoding: 'utf8', data: text };
 }
 
+type TopicConfigs = Map<string, { replicationFactor: number; config: Record<string, unknown> }>;
+
+function summarise(brokers: BrokersView, topics: TopicMetadata[]): ClusterSummary {
+  const partitions = topics.flatMap((t) => t.partitions);
+  return {
+    ...brokers,
+    topics: topics.length,
+    partitions: partitions.length,
+    underReplicated: partitions.filter(isUnderReplicated).length,
+    offline: partitions.filter(isOffline).length,
+  };
+}
+
+function topicViews(topics: TopicMetadata[], configs: TopicConfigs): TopicView[] {
+  return [...topics]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((t) => {
+      const stored = configs.get(t.name);
+      return {
+        name: t.name,
+        partitions: t.partitions.length,
+        replicationFactor: stored?.replicationFactor ?? t.partitions[0]?.replicas.length ?? 0,
+        config: stored?.config ?? t.config ?? {},
+        underReplicated: t.partitions.filter(isUnderReplicated).length,
+        offline: t.partitions.filter(isOffline).length,
+        placement: [...t.partitions]
+          .sort((a, b) => a.partition - b.partition)
+          .map(({ partition, leader, replicas, isr }) => ({ partition, leader, replicas, isr })),
+      };
+    });
+}
+
 /** Read model over the cluster: brokers and topics from Metadata, offsets from ListOffsets. */
 export class ClusterView {
   constructor(
@@ -108,7 +150,10 @@ export class ClusterView {
       this.configSource?.listBrokers().catch(() => []) ?? [],
     ]);
     const live = new Set(cluster.brokers.map((b) => b.brokerId));
-    const down = registered.filter((b) => !live.has(b.brokerId));
+    const down = new Map<number, { brokerId: number; host: string; port: number }>();
+    for (const b of [...(cluster.offlineBrokers ?? []), ...registered]) {
+      if (!live.has(b.brokerId)) down.set(b.brokerId, b);
+    }
     return {
       controllerId: cluster.controllerId,
       controllerEpoch: cluster.controllerEpoch,
@@ -118,38 +163,30 @@ export class ClusterView {
           controller: b.brokerId === cluster.controllerId,
           live: true,
         })),
-        ...down.map((b) => ({ ...b, controller: false, live: false })),
+        ...[...down.values()].map((b) => ({ ...b, controller: false, live: false })),
       ].sort((a, b) => a.brokerId - b.brokerId),
     };
   }
 
   async summary(): Promise<ClusterSummary> {
     const [brokers, topics] = await Promise.all([this.brokers(), this.admin.describeTopics()]);
-    const partitions = topics.flatMap((t) => t.partitions);
-    return {
-      ...brokers,
-      topics: topics.length,
-      partitions: partitions.length,
-      underReplicated: partitions.filter(isUnderReplicated).length,
-      offline: partitions.filter(isOffline).length,
-    };
+    return summarise(brokers, topics);
   }
 
   async topics(): Promise<TopicView[]> {
     const [topics, configs] = await Promise.all([this.admin.describeTopics(), this.topicConfigs()]);
-    return [...topics]
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((t) => {
-        const stored = configs.get(t.name);
-        return {
-          name: t.name,
-          partitions: t.partitions.length,
-          replicationFactor: stored?.replicationFactor ?? t.partitions[0]?.replicas.length ?? 0,
-          config: stored?.config ?? {},
-          underReplicated: t.partitions.filter(isUnderReplicated).length,
-          offline: t.partitions.filter(isOffline).length,
-        };
-      });
+    return topicViews(topics, configs);
+  }
+
+  /** Everything the dashboard's event stream sends, from one read of the cluster metadata. */
+  async snapshot(): Promise<{ cluster: ClusterSummary; topics: TopicView[]; groups: DescribedGroup[] }> {
+    const [brokers, topics, configs, groups] = await Promise.all([
+      this.brokers(),
+      this.admin.describeTopics(),
+      this.topicConfigs(),
+      this.groups(),
+    ]);
+    return { cluster: summarise(brokers, topics), topics: topicViews(topics, configs), groups };
   }
 
   /** The topic's metadata, or undefined when the cluster does not know it. */
@@ -220,9 +257,7 @@ export class ClusterView {
     return this.admin.groupLag(groupId);
   }
 
-  private async topicConfigs(): Promise<
-    Map<string, { replicationFactor: number; config: Record<string, unknown> }>
-  > {
+  private async topicConfigs(): Promise<TopicConfigs> {
     if (!this.configSource) return new Map();
     const state = await this.configSource.loadState();
     return new Map(

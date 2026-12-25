@@ -147,11 +147,17 @@ function metadataResponse(rt: BrokerRuntime, topics: string[] | null): MetadataR
     controllerId: rt.metadata.controllerId,
     controllerEpoch: rt.metadata.controllerEpoch,
     brokers: rt.metadata.brokers(),
+    offlineBrokers: rt.metadata.offlineBrokers(),
     topics: names.map((name) => {
       const topic = rt.metadata.topic(name);
       return topic
-        ? { name, errorCode: ErrorCode.NONE, partitions: topic.partitions }
-        : { name, errorCode: ErrorCode.UNKNOWN_TOPIC_OR_PARTITION, partitions: [] };
+        ? {
+            name,
+            errorCode: ErrorCode.NONE,
+            partitions: topic.partitions,
+            config: topic.config as Record<string, string | number | boolean>,
+          }
+        : { name, errorCode: ErrorCode.UNKNOWN_TOPIC_OR_PARTITION, partitions: [], config: {} };
     }),
   };
 }

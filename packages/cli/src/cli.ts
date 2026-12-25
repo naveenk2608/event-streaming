@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
-import { Command, CommanderError, Option } from 'commander';
+import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
 import { createLogger } from '@tributary/common';
 import {
   AdminClient,
@@ -32,6 +32,17 @@ function parseKeyValues(pairs: string[] | undefined): Record<string, string> {
 }
 
 const collect = (value: string, previous: string[] = []): string[] => [...previous, value];
+
+/** Parses a whole number option, so `-p abc` fails here with a clear message instead of at the broker. */
+const wholeNumber =
+  (min: number) =>
+  (value: string): number => {
+    const n = Number(value);
+    if (!/^-?\d+$/.test(value.trim()) || !Number.isSafeInteger(n) || n < min) {
+      throw new InvalidArgumentError(`expected a whole number of at least ${min}, got "${value}"`);
+    }
+    return n;
+  };
 
 function formatRecord(r: ConsumerRecord, format: string): string {
   if (format === 'json') {
@@ -82,8 +93,8 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
 
   topics
     .command('create <name>')
-    .requiredOption('-p, --partitions <n>', 'number of partitions', (v) => Number(v))
-    .option('-r, --replication-factor <n>', 'replicas per partition', (v) => Number(v))
+    .requiredOption('-p, --partitions <n>', 'number of partitions', wholeNumber(1))
+    .option('-r, --replication-factor <n>', 'replicas per partition', wholeNumber(1))
     .option('-c, --config <key=value>', 'topic setting (repeatable)', collect)
     .action(
       async (name: string, opts: { partitions: number; replicationFactor?: number; config?: string[] }) => {
@@ -106,7 +117,11 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
         `Topic ${name}: ${errorCodeName(topic?.errorCode ?? ErrorCode.UNKNOWN_TOPIC_OR_PARTITION)}`,
       );
     }
-    out(`Topic: ${topic.name}\tPartitions: ${topic.partitions.length}`);
+    const config = Object.entries(topic.config ?? {});
+    out(
+      `Topic: ${topic.name}\tPartitions: ${topic.partitions.length}` +
+        (config.length > 0 ? `\tConfig: ${config.map(([k, v]) => `${k}=${String(v)}`).join(',')}` : ''),
+    );
     for (const p of topic.partitions) {
       out(
         `  Partition: ${p.partition}\tLeader: ${p.leader}\tEpoch: ${p.leaderEpoch}\tReplicas: ${p.replicas.join(',')}\tIsr: ${p.isr.join(',')}`,
@@ -135,7 +150,7 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
     .description('send one record, or one record per stdin line when --value is omitted')
     .option('-k, --key <key>', 'record key')
     .option('-v, --value <value>', 'record value')
-    .option('-p, --partition <n>', 'explicit partition', (v) => Number(v))
+    .option('-p, --partition <n>', 'explicit partition', wholeNumber(0))
     .option('-H, --header <key=value>', 'record header (repeatable)', collect)
     .addOption(new Option('-a, --acks <acks>', 'acknowledgements').choices(['0', '1', 'all']).default('all'))
     .action(
@@ -173,10 +188,10 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
     .addOption(
       new Option('--from <position>', 'start position').choices(['earliest', 'latest']).default('latest'),
     )
-    .option('-p, --partition <n>', 'only this partition', (v) => Number(v))
+    .option('-p, --partition <n>', 'only this partition', wholeNumber(0))
     .option('-g, --group <group>', 'consume as a member of this consumer group')
-    .option('-n, --max-messages <n>', 'stop after this many records', (v) => Number(v))
-    .option('-t, --timeout-ms <ms>', 'stop after this long without new records', (v) => Number(v))
+    .option('-n, --max-messages <n>', 'stop after this many records', wholeNumber(1))
+    .option('-t, --timeout-ms <ms>', 'stop after this long without new records', wholeNumber(0))
     .addOption(
       new Option('-f, --format <format>', 'output format').choices(['text', 'json', 'value']).default('text'),
     )
@@ -238,6 +253,21 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
         }
       },
     );
+
+  program
+    .command('brokers')
+    .description('every registered broker, whether it is up, and which one is the controller')
+    .action(async () => {
+      const admin = new AdminClient(cluster(program.opts()));
+      const info = await admin.describeCluster();
+      const rows = [
+        ...info.brokers.map((b) => ({ ...b, state: b.brokerId === info.controllerId ? 'controller' : 'up' })),
+        ...info.offlineBrokers.map((b) => ({ ...b, state: 'down' })),
+      ].sort((a, b) => a.brokerId - b.brokerId);
+      out('ID\tADDRESS\tSTATE');
+      for (const b of rows) out(`${b.brokerId}\t${b.host}:${b.port}\t${b.state}`);
+      out(`Controller epoch: ${info.controllerEpoch}`);
+    });
 
   const groups = program.command('groups').description('inspect consumer groups');
   groups

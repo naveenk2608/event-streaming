@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createLogger, delay, waitFor } from '@tributary/common';
 import { decodeResponseFrame, encodeRequestFrame, FrameReader } from '@tributary/protocol';
 import { BrokerConnection } from '@tributary/client';
-import { ClientConnection, type RequestHandler } from '../src/connection.js';
+import { ClientConnection, foreignProtocol, type RequestHandler } from '../src/connection.js';
 
 const logger = createLogger({ name: 'test', level: 'silent' });
 
@@ -99,5 +99,35 @@ describe('ClientConnection', () => {
     }
     await waitFor(() => frames.length === 1);
     expect(decodeResponseFrame(frames[0] as Buffer)).toEqual({ correlationId: 4242, body: Buffer.from([7]) });
+  });
+
+  it('answers an HTTP request on the broker port with a 400 and closes, without a warning', async () => {
+    const warnings: unknown[] = [];
+    const quiet = createLogger({ name: 'test', level: 'silent' });
+    let conn: ClientConnection | undefined;
+    const server: Server = createServer((socket: Socket) => {
+      conn = new ClientConnection(socket, async () => null, {
+        maxFrameBytes: 1 << 20,
+        maxInflight: 10,
+        logger: Object.assign(Object.create(quiet) as typeof quiet, {
+          warn: (...args: unknown[]) => warnings.push(args),
+        }),
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
+    const port = (server.address() as AddressInfo).port;
+    const res = await fetch(`http://127.0.0.1:${port}/`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('Tributary protocol');
+    await waitFor(() => conn !== undefined);
+    expect(warnings).toEqual([]);
+  });
+
+  it('tells HTTP and TLS openings apart from Tributary frames', () => {
+    expect(foreignProtocol(Buffer.from('GET / HTTP/1.1\r\n'))).toBe('http');
+    expect(foreignProtocol(Buffer.from('HEAD /health HTTP/1.1\r\n'))).toBe('http');
+    expect(foreignProtocol(Buffer.from([0x16, 0x03, 0x01, 0x02, 0x00]))).toBe('tls');
+    expect(foreignProtocol(Buffer.from([0x00, 0x00, 0x00, 0x10, 0x00, 0x03]))).toBeUndefined();
   });
 });

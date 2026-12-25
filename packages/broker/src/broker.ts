@@ -413,6 +413,7 @@ export class Broker {
         controllerId: req.controllerId,
         controllerEpoch: req.controllerEpoch,
         brokers: req.brokers,
+        offlineBrokers: req.offlineBrokers,
         topics: req.topics.map((t) => ({
           name: t.name,
           topicId: t.topicId,
